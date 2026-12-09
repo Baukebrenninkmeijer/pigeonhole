@@ -189,28 +189,100 @@ rm -f "$M/alpha-alpha/.status"
 
 # The prompt hook tells a running session about mail that arrived after it
 # started, once per arrival, and never leaks the body.
-PH="$(dirname "$PG")/../hooks/prompt-mail.sh"
+PH="$(dirname "$PG")/../hooks/mail-notice.sh"
 for f in $(eval "$A check"); do eval "$A archive $f"; done
 rm -f "$M/alpha-alpha/.notified"
-is "prompt hook silent with no mail" "$(cd "$TMP/alpha" && sh "$PH")" ""
+is "prompt hook silent with no mail" "$(cd "$TMP/alpha" && sh "$PH" </dev/null)" ""
 echo "secret body text" | eval "$B send alpha-alpha" >/dev/null
-OUT=$(cd "$TMP/alpha" && sh "$PH")
+OUT=$(cd "$TMP/alpha" && sh "$PH" </dev/null)
 printf '%s' "$OUT" | python3 -c 'import json,sys; json.loads(sys.stdin.read())' 2>/dev/null \
   && ok "prompt hook emits valid JSON" || fail "prompt hook emits valid JSON" "$OUT"
 printf '%s' "$OUT" | grep -q '1 unread message(s) from beta-beta' \
   && ok "prompt hook names count and sender" || fail "prompt hook names count and sender" "$OUT"
 printf '%s' "$OUT" | grep -q 'secret' \
   && fail "prompt hook hides message text" "$OUT" || ok "prompt hook hides message text"
-is "prompt hook says it once" "$(cd "$TMP/alpha" && sh "$PH")" ""
+is "prompt hook says it once" "$(cd "$TMP/alpha" && sh "$PH" </dev/null)" ""
 sleep 1   # filenames sort by second; a same-second send could sort before the first
 echo again | eval "$B send alpha-alpha" >/dev/null
-(cd "$TMP/alpha" && sh "$PH") | grep -q '2 unread' \
+(cd "$TMP/alpha" && sh "$PH" </dev/null) | grep -q '2 unread' \
   && ok "prompt hook speaks again on a new arrival" \
   || fail "prompt hook speaks again on a new arrival" "silent after a second message"
 rm -f "$M/alpha-alpha/.notified"
 (cd "$TMP/alpha" && sh "$(dirname "$PG")/../hooks/session-start.sh") >/dev/null
-is "session start marks mail as announced" "$(cd "$TMP/alpha" && sh "$PH")" ""
+is "session start marks mail as announced" "$(cd "$TMP/alpha" && sh "$PH" </dev/null)" ""
 for f in $(eval "$A check"); do eval "$A archive $f"; done
+
+# The same notice after a tool call, under that event's name, sharing the marker.
+eval "$B join" >/dev/null     # the retention checks above retired beta
+echo third | eval "$B send alpha-alpha" >/dev/null
+OUT=$(cd "$TMP/alpha" && echo '{}' | sh "$PH" PostToolUse)
+printf '%s' "$OUT" | grep -q '"hookEventName":"PostToolUse"' \
+  && ok "tool-call notice uses its own event name" || fail "tool-call notice uses its own event name" "$OUT"
+is "prompt notice does not repeat a tool-call notice" "$(cd "$TMP/alpha" && echo '{}' | sh "$PH" </dev/null)" ""
+echo "fixing the auth tests" > "$M/beta-beta/.status"
+sleep 1; echo fourth | eval "$B send alpha-alpha" >/dev/null
+(cd "$TMP/alpha" && echo '{}' | sh "$PH" </dev/null) | grep -q 'beta-beta (working on: fixing the auth tests)' \
+  && ok "notice carries the sender's status" || fail "notice carries the sender's status" "no status in notice"
+
+# Stop: block once per arrival while mail is unread, never under the loop guard.
+SH="$(dirname "$PG")/../hooks/stop-mail.sh"
+OUT=$(cd "$TMP/alpha" && echo '{"stop_hook_active":false}' | sh "$SH")
+printf '%s' "$OUT" | grep -q '"decision":"block"' \
+  && ok "stop blocks with unread mail" || fail "stop blocks with unread mail" "$OUT"
+is "stop blocks once per arrival" "$(cd "$TMP/alpha" && echo '{"stop_hook_active":false}' | sh "$SH")" ""
+sleep 1; echo fifth | eval "$B send alpha-alpha" >/dev/null
+is "stop never blocks under the loop guard" "$(cd "$TMP/alpha" && echo '{"stop_hook_active":true}' | sh "$SH")" ""
+for f in $(eval "$A check"); do eval "$A archive $f"; done
+is "stop lets an empty inbox finish" "$(cd "$TMP/alpha" && echo '{}' | sh "$SH")" ""
+
+# reply goes to the from: line of the message it answers.
+echo "question" | eval "$B send alpha-alpha" >/dev/null
+Q=$(eval "$A check")
+echo "answer" | eval "$A reply $Q" >/dev/null
+eval "$B check" | grep -q 'alpha-alpha.md$' && ok "reply reaches the sender" || fail "reply reaches the sender" "nothing in beta's inbox"
+eval "$A archive $Q"; for f in $(eval "$B check"); do eval "$B archive $f"; done
+
+# Collision: a sibling worktree's edit of the same file warns, once, and only
+# for that repo. alpha-wt is a real second worktree of alpha.
+(cd "$TMP/alpha" && git worktree add -q "$TMP/wt" 2>/dev/null)
+mkdir -p "$TMP/alpha/src" "$TMP/wt/src"
+W="cd $TMP/wt && $PG"; eval "$W join" >/dev/null
+ET="$(dirname "$PG")/../hooks/edit-track.sh"
+(cd "$TMP/wt" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/wt/src/app.py" | sh "$ET" record)
+OUT=$(cd "$TMP/alpha" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/alpha/src/app.py" | sh "$ET" warn)
+printf '%s' "$OUT" | python3 -c 'import json,sys; json.loads(sys.stdin.read())' 2>/dev/null \
+  && ok "collision warning is valid JSON" || fail "collision warning is valid JSON" "$OUT"
+printf '%s' "$OUT" | grep -q "editing app.py\. alpha-wt edited it 0 min ago" \
+  && ok "sibling edit of the same file warns" || fail "sibling edit of the same file warns" "$OUT"
+is "collision warns once per edit" "$(cd "$TMP/alpha" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/alpha/src/app.py" | sh "$ET" warn)" ""
+is "a different file does not warn" "$(cd "$TMP/alpha" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/alpha/src/other.py" | sh "$ET" warn)" ""
+mkdir -p "$TMP/beta/src"
+is "another repo's same path does not warn" "$(cd "$TMP/beta" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/beta/src/app.py" | sh "$ET" warn)" ""
+
+# Session end takes the agent off the roster but leaves it addressable.
+(cd "$TMP/wt" && echo '{}' | sh "$(dirname "$PG")/../hooks/session-end.sh")
+eval "$A peers" | grep -q alpha-wt && fail "ended session leaves the roster" "still listed" \
+  || ok "ended session leaves the roster"
+echo late | eval "$A send alpha-wt" >/dev/null && ok "ended session still addressable" \
+  || fail "ended session still addressable" "send refused"
+
+# stats and dashboard read the event log every command above has been filling.
+ST=$(eval "$A stats")
+printf '%s' "$ST" | grep -q 'stops blocked     1' && ok "stats counts stop blocks" || fail "stats counts stop blocks" "$ST"
+printf '%s' "$ST" | grep -q 'time to read      median' && ok "stats reports time to read" || fail "stats reports time to read" "$ST"
+printf '%s' "$ST" | grep -q 'collision warns   1' && ok "stats counts collision warnings" || fail "stats counts collision warnings" "$ST"
+DB=$(eval "$A dashboard")
+[ -f "$DB" ] && grep -q '</html>' "$DB" && ok "dashboard writes a page" || fail "dashboard writes a page" "$DB"
+grep -q 'alpha-wt' "$DB" || grep -q 'beta-beta' "$DB" && ok "dashboard lists agents" || fail "dashboard lists agents" "no agent in page"
+grep -q '<script' "$DB" && fail "dashboard has no scripts" "found a script tag" || ok "dashboard has no scripts"
+
+# The log is trimmed by age, never wiped.
+printf '1\tsend\told\tx/y\n' >> "$HOME/.pigeonhole/events.log"
+eval "$A sweep"
+grep -q "$(printf '^1\t')" "$HOME/.pigeonhole/events.log" && fail "sweep trims old events" "kept a 1970 line" \
+  || ok "sweep trims old events"
+grep -q "$(printf '\tsend\t')" "$HOME/.pigeonhole/events.log" && ok "sweep keeps recent events" \
+  || fail "sweep keeps recent events" "log emptied"
 
 # doctor reports rather than mutates, and must survive a broken install.
 eval "$A doctor" | grep -q '^you:.*alpha-alpha' && ok "doctor identifies you" \
