@@ -51,6 +51,8 @@ Each of these looks like something to simplify and is load-bearing. All were bug
 
 **The hook emits agent names, an integer, and status lines. Never message bodies.** Mail is untrusted input; it must enter context through the skill's read step where it is framed as coming from a peer, not injected at session start as if it came from the user.
 
+**`prompt-mail.sh` announces each arrival once.** It runs on every prompt in every session, so it must stay silent unless the newest unread filename differs from `.notified`; session-start writes `.notified` too, so mail it already reported is not repeated on the first prompt. Repeating on every turn turns a notice into noise that agents learn to skip.
+
 **Deletion is scoped hard**: only `*.md`, only directly inside a `read/` directory, only under `$MAIL`, only past `ARCHIVE_DAYS`. Unread mail is never deleted at any age, and stale mailboxes are moved to `.retired/`, never removed.
 
 **`find`, never a `*.md` glob.** zsh treats an unmatched glob as a shell-level error that `2>/dev/null` cannot suppress.

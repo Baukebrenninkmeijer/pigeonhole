@@ -32,7 +32,12 @@ fi
 
 "$PG" sweep 2>/dev/null
 
-N=$("$PG" check 2>/dev/null | wc -l | tr -d ' ')
+UNREAD=$("$PG" check 2>/dev/null)
+N=$(printf '%s' "$UNREAD" | grep -c .)
+
+# Mark what this session was told about, so prompt-mail.sh does not announce
+# the same messages again on the first prompt.
+[ -n "$UNREAD" ] && printf '%s\n' "$UNREAD" | tail -n 1 | xargs basename > "$HOME/.pigeonhole/mail/$ME/.notified"
 
 BOARD=$("$PG" board 2>/dev/null)
 

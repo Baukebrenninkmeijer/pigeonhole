@@ -187,6 +187,31 @@ rm -f "$M/alpha-alpha/.status"
 [ -f "$M/alpha-alpha/.status" ] && fail "todo hook needs a git repo" "wrote a status from outside one" \
   || ok "todo hook needs a git repo"
 
+# The prompt hook tells a running session about mail that arrived after it
+# started, once per arrival, and never leaks the body.
+PH="$(dirname "$PG")/../hooks/prompt-mail.sh"
+for f in $(eval "$A check"); do eval "$A archive $f"; done
+rm -f "$M/alpha-alpha/.notified"
+is "prompt hook silent with no mail" "$(cd "$TMP/alpha" && sh "$PH")" ""
+echo "secret body text" | eval "$B send alpha-alpha" >/dev/null
+OUT=$(cd "$TMP/alpha" && sh "$PH")
+printf '%s' "$OUT" | python3 -c 'import json,sys; json.loads(sys.stdin.read())' 2>/dev/null \
+  && ok "prompt hook emits valid JSON" || fail "prompt hook emits valid JSON" "$OUT"
+printf '%s' "$OUT" | grep -q '1 unread message(s) from beta-beta' \
+  && ok "prompt hook names count and sender" || fail "prompt hook names count and sender" "$OUT"
+printf '%s' "$OUT" | grep -q 'secret' \
+  && fail "prompt hook hides message text" "$OUT" || ok "prompt hook hides message text"
+is "prompt hook says it once" "$(cd "$TMP/alpha" && sh "$PH")" ""
+sleep 1   # filenames sort by second; a same-second send could sort before the first
+echo again | eval "$B send alpha-alpha" >/dev/null
+(cd "$TMP/alpha" && sh "$PH") | grep -q '2 unread' \
+  && ok "prompt hook speaks again on a new arrival" \
+  || fail "prompt hook speaks again on a new arrival" "silent after a second message"
+rm -f "$M/alpha-alpha/.notified"
+(cd "$TMP/alpha" && sh "$(dirname "$PG")/../hooks/session-start.sh") >/dev/null
+is "session start marks mail as announced" "$(cd "$TMP/alpha" && sh "$PH")" ""
+for f in $(eval "$A check"); do eval "$A archive $f"; done
+
 # doctor reports rather than mutates, and must survive a broken install.
 eval "$A doctor" | grep -q '^you:.*alpha-alpha' && ok "doctor identifies you" \
   || fail "doctor identifies you" "no 'you:' line for alpha-alpha"

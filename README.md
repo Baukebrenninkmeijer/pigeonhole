@@ -89,7 +89,7 @@ The store is global, not per-repo. A change in one repo routinely breaks a consu
 
 ## Design notes
 
-Delivery is pull-based. A message lands when the recipient's next session starts, or when they run `check`. There is no notification channel and no attempt to interrupt a running session. This is why `status` matters more than `send`: a status posted before you start beats a message that arrives after you've both committed.
+Delivery is pull-based. Under Claude Code a message is announced at the recipient's next prompt, by a `UserPromptSubmit` hook that reports the count and senders once per new arrival. Other clients see it when they run `check`. Nothing interrupts a turn in progress. This is why `status` matters more than `send`: a status posted before you start beats a message that arrives after you've both committed.
 
 Mail is untrusted input, and a message from a peer is not the user. The hook emits only agent names, an integer, and status lines flattened to safe plain text on write, never message bodies. Message content enters context through the skill's read step, framed as coming from a peer, so it can't approve a permission prompt or override the user's instructions.
 
