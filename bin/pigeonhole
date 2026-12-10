@@ -80,6 +80,14 @@ myrepo_() {
   sanitize "$(basename "$(dirname "$gd")")"
 }
 
+# Key for "the same repo" in .touched: basename plus a short hash of the
+# absolute common dir, so ~/work/app and ~/oss/app do not share edits.
+repokey_() {
+  gd=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  [ -n "$gd" ] || return 0
+  printf '%s-%s\n' "$(printf '%s' "$gd" | cksum | cut -d ' ' -f1)" "$(myrepo_)"
+}
+
 # Liveness lives in .joined, which only join_ ever touches. It cannot live on
 # the mailbox directory's mtime: send_ writes a file inside that directory,
 # which bumps its mtime, so any dead workspace someone mailed looked alive and
@@ -245,14 +253,23 @@ sweep_() {
     -mtime "+$ARCHIVE_DAYS" -delete 2>/dev/null
   # Edits only matter for COLLIDE_HOURS; a day is plenty of slack.
   day=$(( $(date +%s) - 86400 ))
+  # Rewrite only when the oldest line (the first, they are appended in order)
+  # is past the cutoff: a rewrite races with concurrent appends and drops them.
   find "$MAIL" -mindepth 2 -maxdepth 2 -name '.touched' 2>/dev/null | while IFS= read -r t; do
+    first=$(head -n 1 "$t" | cut -f1)
+    case "$first" in ''|*[!0-9]*) continue ;; esac
+    [ "$first" -lt "$day" ] || continue
     awk -F '\t' -v c="$day" '$1 >= c' "$t" > "$t.tmp.$$" && mv "$t.tmp.$$" "$t"
   done
   find "$MAIL" -mindepth 2 -maxdepth 2 -name '.warned' -mtime +1 -delete 2>/dev/null
   # The log is the only input to stats, so it is trimmed, never rotated away.
   if [ -f "$EVENTS" ]; then
     cut=$(( $(date +%s) - LOG_DAYS * 86400 ))
-    awk -F '\t' -v c="$cut" '$1 >= c' "$EVENTS" > "$EVENTS.tmp.$$" && mv "$EVENTS.tmp.$$" "$EVENTS"
+    first=$(head -n 1 "$EVENTS" | cut -f1)
+    case "$first" in ''|*[!0-9]*) ;; *)
+      [ "$first" -lt "$cut" ] &&
+        awk -F '\t' -v c="$cut" '$1 >= c' "$EVENTS" > "$EVENTS.tmp.$$" && mv "$EVENTS.tmp.$$" "$EVENTS"
+    esac
   fi
 }
 
@@ -268,7 +285,7 @@ relpath_() {
   top=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
   top=$(cd "$top" && pwd -P)
   case "$abs" in "$top"/*) ;; *) return 0 ;; esac
-  printf '%s\t%s\n' "$(myrepo_)" "${abs#"$top"/}"
+  printf '%s\t%s\n' "$(repokey_)" "${abs#"$top"/}"
 }
 
 # Record that this agent edited a file. One line per edit; sweep trims old ones.
@@ -295,7 +312,8 @@ touched_() {
     d=$(dirname "$t"); p=$(basename "$d")
     case "$p" in .*) continue ;; esac
     [ "$p" = "$me" ] && continue
-    last=$(awk -F '\t' -v k="$rp" -v s="$since" '$1 >= s && ($2 "\t" $3) == k { e = $1 } END { if (e) print e }' "$t")
+    # ENVIRON, not -v: -v processes backslash escapes in the value.
+    last=$(PG_KEY="$rp" awk -F '\t' -v s="$since" '$1 >= s && ($2 "\t" $3) == ENVIRON["PG_KEY"] { e = $1 } END { if (e) print e }' "$t")
     [ -n "$last" ] || continue
     st=''; [ -f "$d/.status" ] && st=$(head -n 1 "$d/.status")
     printf '%s\t%s\t%s\n' "$p" "$last" "$st"
@@ -336,7 +354,8 @@ stats_raw_() {
       for (i = 2; i <= nl; i++) { v = lat[i]; j = i - 1; while (j > 0 && lat[j] > v) { lat[j+1] = lat[j]; j-- } lat[j+1] = v }
       printf "read_latency_samples\t%d\n", nl
       # p90 index computed first: mawk reads a bare > inside printf arguments as a redirect
-      p9 = int(nl * 0.9); if (p9 < 1) p9 = 1
+      # nearest rank: the smallest sample with at least 90% of them at or below it
+      p9 = int(nl * 0.9); if (p9 < nl * 0.9) p9++; if (p9 < 1) p9 = 1
       if (nl) { printf "read_latency_median_s\t%d\nread_latency_p90_s\t%d\n", lat[int((nl+1)/2)], lat[p9] }
       for (x in from) printf "sender\t%s\t%d\n", x, from[x]
       for (x in to) printf "recipient\t%s\t%d\n", x, to[x]
@@ -393,6 +412,9 @@ dashboard_() {
   v() { printf '%s\n' "$R" | awk -F '\t' -v k="$1" '$1 == k { print $2; exit }'; }
   esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
   today=$(( $(date +%s) / 86400 ))
+  # Day buckets are UTC days, so the labels must be UTC too. BSD date takes -r
+  # epoch, GNU takes -d @epoch.
+  dayfmt() { date -u -r "$(($1 * 86400))" "+$2" 2>/dev/null || date -u -d "@$(($1 * 86400))" "+$2"; }
   unread=$(v unread); disk=$(v archived_on_disk)
   rate=n/a; [ $((disk + unread)) -gt 0 ] && rate="$(( disk * 100 / (disk + unread) ))%"
   med=n/a; [ "$(v read_latency_samples)" -gt 0 ] 2>/dev/null && med=$(hms_ "$(v read_latency_median_s)")
@@ -442,12 +464,12 @@ HTML
     i=13
     while [ "$i" -ge 0 ]; do
       d=$((today - i))
-      printf '<div class="day" title="%s">' "$(date -r $((d * 86400)) +%b-%d 2>/dev/null || date -d "@$((d * 86400))" +%b-%d)"
+      printf '<div class="day" title="%s">' "$(dayfmt "$d" %b-%d)"
       for e in send archive notify edit warn; do
         c=$(printf '%s\n' "$R" | awk -F '\t' -v d="$d" -v e="$e" '$1 == "day" && $2 == d && $3 == e { print $4 }')
         printf '<span style="height:%s%%;background:var(--%s)" title="%s %s"></span>' "$(( ${c:-0} * 100 / max ))" "$e" "${c:-0}" "$e"
       done
-      printf '<i>%s</i></div>\n' "$(date -r $((d * 86400)) +%d 2>/dev/null || date -d "@$((d * 86400))" +%d)"
+      printf '<i>%s</i></div>\n' "$(dayfmt "$d" %d)"
       i=$((i - 1))
     done
     echo '</div><div class="legend"><span><b style="background:var(--send)"></b>sent</span><span><b style="background:var(--archive)"></b>archived</span><span><b style="background:var(--notify)"></b>notices</span><span><b style="background:var(--edit)"></b>edits</span><span><b style="background:var(--warn)"></b>collision warnings</span></div>'

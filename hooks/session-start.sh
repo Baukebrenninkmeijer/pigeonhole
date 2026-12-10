@@ -17,10 +17,22 @@ set -u
 PG="$(cd "$(dirname "$0")/../bin" 2>/dev/null && pwd)/pigeonhole"
 [ -x "$PG" ] || exit 0
 
+IN=$(cat)
+
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
 ME=$("$PG" join 2>/dev/null) || exit 0
 [ -n "$ME" ] || exit 0
+
+# Remember which sessions are open in this worktree, so session-end only takes
+# the agent off the roster when the last one closes. A crashed session never
+# ends, so a list untouched for BOARD_DAYS is dropped rather than trusted.
+BOX="$HOME/.pigeonhole/mail/$ME"
+SID=$(printf '%s' "$IN" | grep -oE '"session_id"[ ]*:[ ]*"[^"]*"' | head -n 1 | sed 's/.*:[ ]*"//; s/"$//' | tr -c 'A-Za-z0-9._\n-' '-')
+if [ -n "$SID" ]; then
+  [ -n "$(find "$BOX/.sessions" -mtime +2 2>/dev/null)" ] && rm -f "$BOX/.sessions"
+  grep -qxF "$SID" "$BOX/.sessions" 2>/dev/null || printf '%s\n' "$SID" >> "$BOX/.sessions"
+fi
 
 # Keep a stable path to the binary regardless of where the plugin was
 # installed, so SKILL.md can name one path that is true on every machine and
@@ -35,9 +47,12 @@ fi
 UNREAD=$("$PG" check 2>/dev/null)
 N=$(printf '%s' "$UNREAD" | grep -c .)
 
-# Mark what this session was told about, so prompt-mail.sh does not announce
+# Mark what this session was told about, so mail-notice.sh does not announce
 # the same messages again on the first prompt.
-[ -n "$UNREAD" ] && printf '%s\n' "$UNREAD" | tail -n 1 | xargs basename > "$HOME/.pigeonhole/mail/$ME/.notified"
+if [ -n "$UNREAD" ]; then
+  NEWEST=$(printf '%s\n' "$UNREAD" | tail -n 1)
+  printf '%s\n' "${NEWEST##*/}" > "$BOX/.notified"
+fi
 
 BOARD=$("$PG" board 2>/dev/null)
 

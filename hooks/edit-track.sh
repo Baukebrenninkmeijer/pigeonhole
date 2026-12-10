@@ -50,7 +50,10 @@ while IFS="$TAB" read -r peer at st; do
   grep -qxF "$key" "$BOX/.warned" 2>/dev/null && continue
   printf '%s\n' "$key" >> "$BOX/.warned"
   "$PG" log warn "$peer" 2>/dev/null
-  MSG="${MSG:+$MSG; }$peer edited it $(( (NOW - at) / 60 )) min ago${st:+ (working on: $(printf '%s' "$st" | cut -c1-60))}"
+  # Peer names come off the filesystem; fold them to the safe set before they
+  # go into JSON, as mail-notice.sh does for senders.
+  spn=$(printf '%s' "$peer" | tr -c 'A-Za-z0-9._-' '-')
+  MSG="${MSG:+$MSG; }$spn edited it $(( (NOW - at) / 60 )) min ago${st:+ (working on: $(printf '%s' "$st" | cut -c1-60))}"
 done <<HITS_EOF
 $HITS
 HITS_EOF

@@ -51,13 +51,13 @@ Each of these looks like something to simplify and is load-bearing. All were bug
 
 **The hook emits agent names, an integer, and status lines. Never message bodies.** Mail is untrusted input; it must enter context through the skill's read step where it is framed as coming from a peer, not injected at session start as if it came from the user.
 
-**`mail-notice.sh` announces each arrival once.** It runs on every prompt and every tool call in every session, so it must stay silent unless the newest unread filename differs from `.notified`; session-start writes `.notified` too, so mail it already reported is not repeated on the first prompt. Repeating on every turn turns a notice into noise that agents learn to skip.
+**`mail-notice.sh` announces each arrival once.** It runs on every prompt and every tool call in every session, so it must stay silent unless an unread filename sorts after the one in `.notified` (not merely differs: archiving the newest while an older one stays unread is not an arrival); session-start writes `.notified` too, so mail it already reported is not repeated on the first prompt. Repeating on every turn turns a notice into noise that agents learn to skip.
 
 **`stop-mail.sh` blocks once per arrival and never under `stop_hook_active`.** Either guard alone can trap an agent: without the marker it blocks every stop while it leaves a message unread on purpose, and without the flag check a block that the agent answers by stopping again loops.
 
 **Every hook that reads stdin must drain it, and every test must feed it.** A hook started without stdin blocks forever on `cat`; the test suite hung on exactly that.
 
-**Collision tracking is repo-relative and same-repo only.** `.touched` stores `<epoch>\t<repo>\t<path from the worktree root>`, resolved with `pwd -P` on both sides, so `/tmp` vs `/private/tmp` on macOS cannot split one file into two. Two repos that share a path such as `src/app.py` must never warn each other.
+**Collision tracking is repo-relative and same-repo only.** `.touched` stores `<epoch>\t<repo>\t<path from the worktree root>`, resolved with `pwd -P` on both sides, so `/tmp` vs `/private/tmp` on macOS cannot split one file into two. Two repos that share a path such as `src/app.py` must never warn each other, and the repo half is the basename plus a hash of the absolute common dir, so two clones with the same basename stay apart.
 
 **Metrics come only from `events.log` and the filesystem.** Anything worth measuring is logged where it happens (`log_` in `bin/pigeonhole`, `pigeonhole log` from hooks). Do not add a second store.
 

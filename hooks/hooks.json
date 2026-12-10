@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/edit-track.sh record\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/edit-track.sh\" record",
             "timeout": 5
           }
         ]
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mail-notice.sh PostToolUse\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mail-notice.sh\" PostToolUse",
             "timeout": 5
           }
         ]
@@ -49,7 +49,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mail-notice.sh UserPromptSubmit\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mail-notice.sh\" UserPromptSubmit",
             "timeout": 5
           }
         ]
@@ -61,7 +61,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/edit-track.sh warn\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/edit-track.sh\" warn",
             "timeout": 5
           }
         ]

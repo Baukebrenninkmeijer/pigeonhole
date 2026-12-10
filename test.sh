@@ -242,6 +242,26 @@ echo "answer" | eval "$A reply $Q" >/dev/null
 eval "$B check" | grep -q 'alpha-alpha.md$' && ok "reply reaches the sender" || fail "reply reaches the sender" "nothing in beta's inbox"
 eval "$A archive $Q"; for f in $(eval "$B check"); do eval "$B archive $f"; done
 
+# Archiving the newest message while an older one stays unread is not a new
+# arrival: neither the notice nor the stop block may fire again.
+for f in $(eval "$A check"); do eval "$A archive $f"; done
+rm -f "$M/alpha-alpha/.notified" "$M/alpha-alpha/.stopblocked"
+echo older | eval "$B send alpha-alpha" >/dev/null
+sleep 1; echo newer | eval "$B send alpha-alpha" >/dev/null
+# A subagent's tool call must not announce, nor use up the marker.
+is "notice stays silent for a subagent" "$(cd "$TMP/alpha" && echo '{"agent_id":"sub1"}' | sh "$PH" PostToolUse)" ""
+(cd "$TMP/alpha" && echo '{}' | sh "$PH" PostToolUse) | grep -q '2 unread' \
+  && ok "notice fires after a subagent was skipped" || fail "notice fires after a subagent was skipped" "silent"
+(cd "$TMP/alpha" && echo '{}' | sh "$SH") | grep -q '"decision":"block"' \
+  && ok "stop blocks on the pair" || fail "stop blocks on the pair" "did not block"
+eval "$A archive $(eval "$A check" | tail -n 1)"
+is "notice silent after archiving the newest" "$(cd "$TMP/alpha" && echo '{}' | sh "$PH" PostToolUse)" ""
+is "stop silent after archiving the newest" "$(cd "$TMP/alpha" && echo '{}' | sh "$SH")" ""
+sleep 1; echo newest | eval "$B send alpha-alpha" >/dev/null
+(cd "$TMP/alpha" && echo '{}' | sh "$PH" PostToolUse) | grep -q '2 unread' \
+  && ok "notice fires for a genuinely newer message" || fail "notice fires for a genuinely newer message" "silent"
+for f in $(eval "$A check"); do eval "$A archive $f"; done
+
 # Collision: a sibling worktree's edit of the same file warns, once, and only
 # for that repo. alpha-wt is a real second worktree of alpha.
 (cd "$TMP/alpha" && git worktree add -q "$TMP/wt" 2>/dev/null)
@@ -259,6 +279,33 @@ is "a different file does not warn" "$(cd "$TMP/alpha" && printf '{"tool_input":
 mkdir -p "$TMP/beta/src"
 is "another repo's same path does not warn" "$(cd "$TMP/beta" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/beta/src/app.py" | sh "$ET" warn)" ""
 
+# Same repo basename under different parents is two repos: no cross warnings.
+mkdir -p "$TMP/x1/app" "$TMP/x2/app"
+for r in x1 x2; do (cd "$TMP/$r/app" && git init -q . && git commit -q --allow-empty -m init && mkdir -p src); done
+(cd "$TMP/x2/app" && git worktree add -q "$TMP/x2/app-wt" 2>/dev/null && mkdir -p "$TMP/x2/app-wt/src")
+(cd "$TMP/x1/app" && sh "$PG" join >/dev/null && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/x1/app/src/a.py" | sh "$ET" record)
+is "same basename in another parent does not warn" "$(cd "$TMP/x2/app-wt" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/x2/app-wt/src/a.py" | sh "$ET" warn)" ""
+
+# Every command in hooks.json must actually run: a misplaced quote makes the
+# script path "edit-track.sh warn", which does not exist, and sh exits 2.
+CMDS=$(grep '"command": "' "$(dirname "$PG")/../hooks/hooks.json" | sed 's/^ *"command": *"//; s/",\{0,1\}$//; s/\\"/"/g')
+[ -n "$CMDS" ] || fail "hooks.json commands run" "no commands found"
+printf '%s\n' "$CMDS" | while IFS= read -r cmd; do
+  (cd "$TMP" && CLAUDE_PLUGIN_ROOT="$(dirname "$PG")/.." sh -c "$cmd" </dev/null >/dev/null 2>&1) \
+    && ok "hooks.json runs: $cmd" || fail "hooks.json runs: $cmd" "nonzero exit"
+done > "$TMP/hooks.out"
+cat "$TMP/hooks.out"; grep -q '^FAIL' "$TMP/hooks.out" && FAILED=1
+
+# Two sessions in one worktree: the first to end must not hide the second.
+SS="$(dirname "$PG")/../hooks/session-start.sh"; SE="$(dirname "$PG")/../hooks/session-end.sh"
+for s in s1 s2; do (cd "$TMP/wt" && printf '{"session_id":"%s"}' "$s" | sh "$SS" >/dev/null); done
+(cd "$TMP/wt" && echo '{"session_id":"s1"}' | sh "$SE")
+eval "$A peers" | grep -q alpha-wt && ok "first session ending keeps the roster entry" \
+  || fail "first session ending keeps the roster entry" "dropped while s2 is open"
+(cd "$TMP/wt" && echo '{"session_id":"s2"}' | sh "$SE")
+eval "$A peers" | grep -q alpha-wt && fail "last session ending leaves the roster" "still listed" \
+  || ok "last session ending leaves the roster"
+
 # Session end takes the agent off the roster but leaves it addressable.
 (cd "$TMP/wt" && echo '{}' | sh "$(dirname "$PG")/../hooks/session-end.sh")
 eval "$A peers" | grep -q alpha-wt && fail "ended session leaves the roster" "still listed" \
@@ -268,7 +315,7 @@ echo late | eval "$A send alpha-wt" >/dev/null && ok "ended session still addres
 
 # stats and dashboard read the event log every command above has been filling.
 ST=$(eval "$A stats")
-printf '%s' "$ST" | grep -q 'stops blocked     1' && ok "stats counts stop blocks" || fail "stats counts stop blocks" "$ST"
+printf '%s' "$ST" | grep -q 'stops blocked     2' && ok "stats counts stop blocks" || fail "stats counts stop blocks" "$ST"
 printf '%s' "$ST" | grep -q 'time to read      median' && ok "stats reports time to read" || fail "stats reports time to read" "$ST"
 printf '%s' "$ST" | grep -q 'collision warns   1' && ok "stats counts collision warnings" || fail "stats counts collision warnings" "$ST"
 DB=$(eval "$A dashboard")
@@ -277,7 +324,8 @@ grep -q 'alpha-wt' "$DB" || grep -q 'beta-beta' "$DB" && ok "dashboard lists age
 grep -q '<script' "$DB" && fail "dashboard has no scripts" "found a script tag" || ok "dashboard has no scripts"
 
 # The log is trimmed by age, never wiped.
-printf '1\tsend\told\tx/y\n' >> "$HOME/.pigeonhole/events.log"
+# The log is chronological, so the oldest line is the first one.
+{ printf '1\tsend\told\tx/y\n'; cat "$HOME/.pigeonhole/events.log"; } > "$TMP/events.new" && mv "$TMP/events.new" "$HOME/.pigeonhole/events.log"
 eval "$A sweep"
 grep -q "$(printf '^1\t')" "$HOME/.pigeonhole/events.log" && fail "sweep trims old events" "kept a 1970 line" \
   || ok "sweep trims old events"

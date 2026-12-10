@@ -10,8 +10,11 @@
 # an agent working on its own: it may not see a prompt for an hour.
 #
 # It speaks once per new arrival, not once per call: the newest unread
-# filename it reported is kept in .notified, and it stays silent until a newer
-# one lands. Both events share the marker, so whichever fires first announces.
+# filename it reported is kept in .notified, and it stays silent until an
+# unread one sorts after it. (Not "differs from": archiving the newest while an
+# older one stays unread must not re-announce.) Both events share the marker,
+# so whichever fires first announces. It runs after every tool call, so the
+# common case, nothing newer than the marker, is settled with one find.
 #
 # Like the session-start hook it emits names, counts and already-flattened
 # status lines, never message text. Mail is untrusted input and enters context
@@ -22,7 +25,10 @@ set -u
 EVENT=${1:-UserPromptSubmit}
 PG="$(cd "$(dirname "$0")/../bin" 2>/dev/null && pwd)/pigeonhole"
 [ -x "$PG" ] || exit 0
-cat >/dev/null                   # drain the hook input; nothing in it is needed
+IN=$(cat)                        # drain the hook input
+# A subagent's tool calls fire this hook too, and its context is not the one
+# that should be told. Announcing there would also use up the marker.
+printf '%s' "$IN" | grep -q '"agent_id"' && exit 0
 
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
@@ -31,13 +37,24 @@ MAIL="$HOME/.pigeonhole/mail"
 BOX="$MAIL/$ME"
 [ -d "$BOX" ] || exit 0          # never joined: nobody can have written to us
 
-UNREAD=$("$PG" check 2>/dev/null)
+# Fast path: no message newer than the marker, nothing to announce.
+if [ -f "$BOX/.notified" ] &&
+   [ -z "$(find "$BOX" -maxdepth 1 -name '*.md' -newer "$BOX/.notified" 2>/dev/null)" ]; then
+  exit 0
+fi
+
+# Same listing as `check`, without the extra whoami it costs. Filenames start
+# with a timestamp, so the last line is the newest arrival.
+UNREAD=$(find "$BOX" -maxdepth 1 -name '*.md' 2>/dev/null | sort)
 [ -n "$UNREAD" ] || exit 0
 
-# check sorts, and filenames start with a timestamp, so the last line is the
-# newest arrival.
-NEWEST=$(printf '%s\n' "$UNREAD" | tail -n 1 | xargs basename)
-[ "$(cat "$BOX/.notified" 2>/dev/null)" = "$NEWEST" ] && exit 0
+NEWEST=$(printf '%s\n' "$UNREAD" | tail -n 1)
+NEWEST=${NEWEST##*/}
+LAST=$(cat "$BOX/.notified" 2>/dev/null)
+if [ -n "$LAST" ]; then
+  [ "$LAST" != "$NEWEST" ] &&
+    [ "$(printf '%s\n%s\n' "$LAST" "$NEWEST" | LC_ALL=C sort | tail -n 1)" = "$NEWEST" ] || exit 0
+fi
 printf '%s\n' "$NEWEST" > "$BOX/.notified"
 
 N=$(printf '%s\n' "$UNREAD" | wc -l | tr -d ' ')
