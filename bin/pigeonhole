@@ -335,7 +335,9 @@ stats_raw_() {
       # median and p90 time to read, insertion sort is fine at mailbox scale
       for (i = 2; i <= nl; i++) { v = lat[i]; j = i - 1; while (j > 0 && lat[j] > v) { lat[j+1] = lat[j]; j-- } lat[j+1] = v }
       printf "read_latency_samples\t%d\n", nl
-      if (nl) { printf "read_latency_median_s\t%d\nread_latency_p90_s\t%d\n", lat[int((nl+1)/2)], lat[int(nl*0.9) > 0 ? int(nl*0.9) : 1] }
+      # p90 index computed first: mawk reads a bare > inside printf arguments as a redirect
+      p9 = int(nl * 0.9); if (p9 < 1) p9 = 1
+      if (nl) { printf "read_latency_median_s\t%d\nread_latency_p90_s\t%d\n", lat[int((nl+1)/2)], lat[p9] }
       for (x in from) printf "sender\t%s\t%d\n", x, from[x]
       for (x in to) printf "recipient\t%s\t%d\n", x, to[x]
       for (k in day) printf "day\t%s\t%d\n", k, day[k]
