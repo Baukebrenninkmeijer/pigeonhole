@@ -48,7 +48,7 @@ N=$(printf '%s\n' "$UNREAD" | wc -l | tr -d ' ')
 # board status rides along (flattened on write by `status`), so the agent can
 # judge urgency without opening anything.
 FROM=$(printf '%s\n' "$UNREAD" | while IFS= read -r f; do
-  basename "$f" .md | cut -d- -f5- | tr -c 'A-Za-z0-9._-\n' '-'
+  basename "$f" .md | cut -d- -f5- | tr -c 'A-Za-z0-9._\n-' '-'
 done | sort -u | head -n 5 | while IFS= read -r s; do
   st=$(head -n 1 "$MAIL/$s/.status" 2>/dev/null | cut -c1-60)
   printf '%s%s; ' "$s" "${st:+ (working on: $st)}"
