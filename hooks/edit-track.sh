@@ -46,6 +46,8 @@ MSG=""
 TAB=$(printf '\t')
 while IFS="$TAB" read -r peer at st; do
   [ -n "$peer" ] || continue
+  # .touched is a peer's file: only a plain integer may reach the arithmetic.
+  case "$at" in ''|*[!0-9]*) continue ;; esac
   key="$peer$TAB$F$TAB$at"
   grep -qxF "$key" "$BOX/.warned" 2>/dev/null && continue
   printf '%s\n' "$key" >> "$BOX/.warned"

@@ -25,13 +25,15 @@ ME=$("$PG" join 2>/dev/null) || exit 0
 [ -n "$ME" ] || exit 0
 
 # Remember which sessions are open in this worktree, so session-end only takes
-# the agent off the roster when the last one closes. A crashed session never
-# ends, so a list untouched for BOARD_DAYS is dropped rather than trusted.
+# the agent off the roster when the last one closes. One file per session, so
+# concurrent starts never rewrite a shared file. A crashed session never ends,
+# and mail-notice.sh keeps a live one fresh, so files older than 2 days go.
 BOX="$HOME/.pigeonhole/mail/$ME"
-SID=$(printf '%s' "$IN" | grep -oE '"session_id"[ ]*:[ ]*"[^"]*"' | head -n 1 | sed 's/.*:[ ]*"//; s/"$//' | tr -c 'A-Za-z0-9._\n-' '-')
+SID=$(printf '%s' "$IN" | grep -oE '"session_id"[ ]*:[ ]*"[^"]*"' | head -n 1 | sed 's/.*:[ ]*"//; s/"$//' | tr -c 'A-Za-z0-9\n-' '-')
 if [ -n "$SID" ]; then
-  [ -n "$(find "$BOX/.sessions" -mtime +2 2>/dev/null)" ] && rm -f "$BOX/.sessions"
-  grep -qxF "$SID" "$BOX/.sessions" 2>/dev/null || printf '%s\n' "$SID" >> "$BOX/.sessions"
+  [ -f "$BOX/.sessions" ] && rm -f "$BOX/.sessions"     # the old single-file format
+  mkdir -p "$BOX/.sessions" && touch "$BOX/.sessions/$SID"
+  find "$BOX/.sessions" -type f -mtime +2 -exec rm -f {} + 2>/dev/null
 fi
 
 # Keep a stable path to the binary regardless of where the plugin was
@@ -50,8 +52,11 @@ N=$(printf '%s' "$UNREAD" | grep -c .)
 # Mark what this session was told about, so mail-notice.sh does not announce
 # the same messages again on the first prompt.
 if [ -n "$UNREAD" ]; then
-  NEWEST=$(printf '%s\n' "$UNREAD" | tail -n 1)
-  printf '%s\n' "${NEWEST##*/}" > "$BOX/.notified"
+  printf '%s\n' "$UNREAD" | sed 's|.*/||' | LC_ALL=C sort > "$BOX/.notified"
+  # Date the marker to the newest message it covers, so mail landing after
+  # this listing is always newer than it (mail-notice.sh's fast path).
+  NEWEST=$(printf '%s\n' "$UNREAD" | tr '\n' '\0' | xargs -0 ls -t 2>/dev/null | head -n 1)
+  [ -n "$NEWEST" ] && touch -r "$NEWEST" "$BOX/.notified" 2>/dev/null
 fi
 
 BOARD=$("$PG" board 2>/dev/null)

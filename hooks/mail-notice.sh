@@ -9,12 +9,14 @@
 # on every prompt and after every tool call. The tool-call half is what reaches
 # an agent working on its own: it may not see a prompt for an hour.
 #
-# It speaks once per new arrival, not once per call: the newest unread
-# filename it reported is kept in .notified, and it stays silent until an
-# unread one sorts after it. (Not "differs from": archiving the newest while an
-# older one stays unread must not re-announce.) Both events share the marker,
-# so whichever fires first announces. It runs after every tool call, so the
-# common case, nothing newer than the marker, is settled with one find.
+# It speaks once per new arrival, not once per call: the sorted list of unread
+# filenames it has reported is kept in .notified, and it stays silent until an
+# unread one is not on that list. (A set, not a high-water name: a message that
+# sorts before an announced one still counts, and archiving one never
+# re-announces the rest.) Both events share the marker, so whichever fires
+# first announces. It runs after every tool call, so the common case, nothing
+# newer than the marker, is settled with one find. It also touches this
+# session's file in .sessions/, which keeps a long session from looking crashed.
 #
 # Like the session-start hook it emits names, counts and already-flattened
 # status lines, never message text. Mail is untrusted input and enters context
@@ -37,6 +39,13 @@ MAIL="$HOME/.pigeonhole/mail"
 BOX="$MAIL/$ME"
 [ -d "$BOX" ] || exit 0          # never joined: nobody can have written to us
 
+if [ -d "$BOX/.sessions" ]; then
+  case "$IN" in *'"session_id"'*)
+    SID=$(printf '%s' "$IN" | grep -oE '"session_id"[ ]*:[ ]*"[^"]*"' | head -n 1 | sed 's/.*:[ ]*"//; s/"$//' | tr -c 'A-Za-z0-9\n-' '-')
+    [ -n "$SID" ] && touch "$BOX/.sessions/$SID" 2>/dev/null ;;
+  esac
+fi
+
 # Fast path: no message newer than the marker, nothing to announce.
 if [ -f "$BOX/.notified" ] &&
    [ -z "$(find "$BOX" -maxdepth 1 -name '*.md' -newer "$BOX/.notified" 2>/dev/null)" ]; then
@@ -45,17 +54,17 @@ fi
 
 # Same listing as `check`, without the extra whoami it costs. Filenames start
 # with a timestamp, so the last line is the newest arrival.
-UNREAD=$(find "$BOX" -maxdepth 1 -name '*.md' 2>/dev/null | sort)
+UNREAD=$(find "$BOX" -maxdepth 1 -name '*.md' 2>/dev/null | LC_ALL=C sort)
 [ -n "$UNREAD" ] || exit 0
 
-NEWEST=$(printf '%s\n' "$UNREAD" | tail -n 1)
-NEWEST=${NEWEST##*/}
-LAST=$(cat "$BOX/.notified" 2>/dev/null)
-if [ -n "$LAST" ]; then
-  [ "$LAST" != "$NEWEST" ] &&
-    [ "$(printf '%s\n%s\n' "$LAST" "$NEWEST" | LC_ALL=C sort | tail -n 1)" = "$NEWEST" ] || exit 0
-fi
-printf '%s\n' "$NEWEST" > "$BOX/.notified"
+CUR=$(printf '%s\n' "$UNREAD" | sed 's|.*/||')
+SEEN="$BOX/.notified"; [ -f "$SEEN" ] || SEEN=/dev/null
+[ -n "$(printf '%s\n' "$CUR" | LC_ALL=C comm -13 "$SEEN" -)" ] || exit 0
+printf '%s\n' "$CUR" > "$BOX/.notified"
+# Date the marker to the newest listed message, so one that landed between the
+# listing and this write is still newer than it on the next call.
+NEWEST=$(printf '%s\n' "$UNREAD" | tr '\n' '\0' | xargs -0 ls -t 2>/dev/null | head -n 1)
+[ -n "$NEWEST" ] && touch -r "$NEWEST" "$BOX/.notified" 2>/dev/null
 
 N=$(printf '%s\n' "$UNREAD" | wc -l | tr -d ' ')
 

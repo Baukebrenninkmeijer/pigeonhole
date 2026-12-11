@@ -28,16 +28,12 @@ BOX="$HOME/.pigeonhole/mail/$ME"
 UNREAD=$("$PG" check 2>/dev/null)
 [ -n "$UNREAD" ] || exit 0
 
-NEWEST=$(printf '%s\n' "$UNREAD" | tail -n 1)
-NEWEST=${NEWEST##*/}
-# Block only when something unread sorts after the marker; archiving the newest
-# while an older message stays unread is not a new arrival.
-LAST=$(cat "$BOX/.stopblocked" 2>/dev/null)
-if [ -n "$LAST" ]; then
-  [ "$LAST" != "$NEWEST" ] &&
-    [ "$(printf '%s\n%s\n' "$LAST" "$NEWEST" | LC_ALL=C sort | tail -n 1)" = "$NEWEST" ] || exit 0
-fi
-printf '%s\n' "$NEWEST" > "$BOX/.stopblocked"
+CUR=$(printf '%s\n' "$UNREAD" | sed 's|.*/||')
+# Block only when something unread is not on the list already blocked for;
+# archiving one while another stays unread is not a new arrival.
+SEEN="$BOX/.stopblocked"; [ -f "$SEEN" ] || SEEN=/dev/null
+[ -n "$(printf '%s\n' "$CUR" | LC_ALL=C comm -13 "$SEEN" -)" ] || exit 0
+printf '%s\n' "$CUR" > "$BOX/.stopblocked"
 
 N=$(printf '%s\n' "$UNREAD" | wc -l | tr -d ' ')
 "$PG" log block "$N" 2>/dev/null

@@ -208,7 +208,7 @@ echo again | eval "$B send alpha-alpha" >/dev/null
   && ok "prompt hook speaks again on a new arrival" \
   || fail "prompt hook speaks again on a new arrival" "silent after a second message"
 rm -f "$M/alpha-alpha/.notified"
-(cd "$TMP/alpha" && sh "$(dirname "$PG")/../hooks/session-start.sh") >/dev/null
+(cd "$TMP/alpha" && sh "$(dirname "$PG")/../hooks/session-start.sh" </dev/null) >/dev/null
 is "session start marks mail as announced" "$(cd "$TMP/alpha" && sh "$PH" </dev/null)" ""
 for f in $(eval "$A check"); do eval "$A archive $f"; done
 
@@ -262,6 +262,21 @@ sleep 1; echo newest | eval "$B send alpha-alpha" >/dev/null
   && ok "notice fires for a genuinely newer message" || fail "notice fires for a genuinely newer message" "silent"
 for f in $(eval "$A check"); do eval "$A archive $f"; done
 
+# A message whose name sorts before one already announced is still an arrival.
+rm -f "$M/alpha-alpha/.notified" "$M/alpha-alpha/.stopblocked"
+echo first | eval "$B send alpha-alpha" >/dev/null
+(cd "$TMP/alpha" && echo '{}' | sh "$PH" PostToolUse) | grep -q '1 unread' \
+  && ok "notice announces the first message" || fail "notice announces the first message" "silent"
+(cd "$TMP/alpha" && echo '{}' | sh "$SH") | grep -q '"decision":"block"' \
+  && ok "stop blocks on the first message" || fail "stop blocks on the first message" "did not block"
+sleep 1; echo early > "$M/alpha-alpha/19990101-000000-0-1-beta-beta.md"
+(cd "$TMP/alpha" && echo '{}' | sh "$PH" PostToolUse) | grep -q '2 unread' \
+  && ok "notice announces a message that sorts earlier" || fail "notice announces a message that sorts earlier" "silent"
+(cd "$TMP/alpha" && echo '{}' | sh "$SH") | grep -q '"decision":"block"' \
+  && ok "stop blocks on a message that sorts earlier" || fail "stop blocks on a message that sorts earlier" "did not block"
+is "notice silent once the set is announced" "$(cd "$TMP/alpha" && echo '{}' | sh "$PH" PostToolUse)" ""
+for f in $(eval "$A check"); do eval "$A archive $f"; done
+
 # Collision: a sibling worktree's edit of the same file warns, once, and only
 # for that repo. alpha-wt is a real second worktree of alpha.
 (cd "$TMP/alpha" && git worktree add -q "$TMP/wt" 2>/dev/null)
@@ -278,6 +293,16 @@ is "collision warns once per edit" "$(cd "$TMP/alpha" && printf '{"tool_input":{
 is "a different file does not warn" "$(cd "$TMP/alpha" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/alpha/src/other.py" | sh "$ET" warn)" ""
 mkdir -p "$TMP/beta/src"
 is "another repo's same path does not warn" "$(cd "$TMP/beta" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/beta/src/app.py" | sh "$ET" warn)" ""
+
+# A peer's .touched is untrusted: a non-numeric epoch must never reach shell
+# arithmetic, where $(...) inside it would run.
+printf '%s\t%s\n' 'NOW[$(touch '"$TMP"'/pwned)]' "$(tail -n 1 "$M/alpha-wt/.touched" | cut -f2-)" >> "$M/alpha-wt/.touched"
+(cd "$TMP/alpha" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/alpha/src/app.py" | sh "$ET" warn) >/dev/null 2>&1
+is "malicious .touched line exits 0" "$?" "0"
+[ -e "$TMP/pwned" ] && fail "malicious .touched line runs nothing" "command executed" || ok "malicious .touched line runs nothing"
+(cd "$TMP/alpha" && printf '{"tool_input":{"file_path":"%s"}}' "$TMP/alpha/src/app.py" | dash "$ET" warn) >/dev/null 2>&1
+[ -e "$TMP/pwned" ] && fail "malicious .touched line runs nothing (dash)" "command executed" || ok "malicious .touched line runs nothing (dash)"
+sed -i.bak '/^NOW/d' "$M/alpha-wt/.touched"; rm -f "$M/alpha-wt/.touched.bak"
 
 # Same repo basename under different parents is two repos: no cross warnings.
 mkdir -p "$TMP/x1/app" "$TMP/x2/app"
@@ -300,6 +325,8 @@ cat "$TMP/hooks.out"; grep -q '^FAIL' "$TMP/hooks.out" && FAILED=1
 SS="$(dirname "$PG")/../hooks/session-start.sh"; SE="$(dirname "$PG")/../hooks/session-end.sh"
 for s in s1 s2; do (cd "$TMP/wt" && printf '{"session_id":"%s"}' "$s" | sh "$SS" >/dev/null); done
 (cd "$TMP/wt" && echo '{"session_id":"s1"}' | sh "$SE")
+[ -f "$M/alpha-wt/.sessions/s2" ] && ok "session start writes one file per session" \
+  || fail "session start writes one file per session" "no .sessions/s2"
 eval "$A peers" | grep -q alpha-wt && ok "first session ending keeps the roster entry" \
   || fail "first session ending keeps the roster entry" "dropped while s2 is open"
 (cd "$TMP/wt" && echo '{"session_id":"s2"}' | sh "$SE")
@@ -315,7 +342,7 @@ echo late | eval "$A send alpha-wt" >/dev/null && ok "ended session still addres
 
 # stats and dashboard read the event log every command above has been filling.
 ST=$(eval "$A stats")
-printf '%s' "$ST" | grep -q 'stops blocked     2' && ok "stats counts stop blocks" || fail "stats counts stop blocks" "$ST"
+printf '%s' "$ST" | grep -q 'stops blocked     4' && ok "stats counts stop blocks" || fail "stats counts stop blocks" "$ST"
 printf '%s' "$ST" | grep -q 'time to read      median' && ok "stats reports time to read" || fail "stats reports time to read" "$ST"
 printf '%s' "$ST" | grep -q 'collision warns   1' && ok "stats counts collision warnings" || fail "stats counts collision warnings" "$ST"
 DB=$(eval "$A dashboard")
@@ -331,6 +358,13 @@ grep -q "$(printf '^1\t')" "$HOME/.pigeonhole/events.log" && fail "sweep trims o
   || ok "sweep trims old events"
 grep -q "$(printf '\tsend\t')" "$HOME/.pigeonhole/events.log" && ok "sweep keeps recent events" \
   || fail "sweep keeps recent events" "log emptied"
+
+# Sweep leaves a log alone until it is a day past the horizon.
+{ printf '%s\tsend\told\tx/y\n' "$(( $(date +%s) - 90 * 86400 - 3600 ))"; cat "$HOME/.pigeonhole/events.log"; } > "$TMP/events.new" \
+  && mv "$TMP/events.new" "$HOME/.pigeonhole/events.log"
+N0=$(wc -l < "$HOME/.pigeonhole/events.log")
+eval "$A sweep"
+is "sweep waits a day past the horizon" "$(wc -l < "$HOME/.pigeonhole/events.log")" "$N0"
 
 # doctor reports rather than mutates, and must survive a broken install.
 eval "$A doctor" | grep -q '^you:.*alpha-alpha' && ok "doctor identifies you" \

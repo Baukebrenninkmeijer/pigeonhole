@@ -187,7 +187,7 @@ check_() {
   mkdir -p "$MAIL/$me/read"               # keeps find from erroring pre-join
   # find, never ls *.md — zsh treats an unmatched glob as a shell-level error
   # that 2>/dev/null cannot suppress
-  find "$MAIL/$me" -maxdepth 1 -name '*.md' 2>/dev/null | sort
+  find "$MAIL/$me" -maxdepth 1 -name '*.md' 2>/dev/null | LC_ALL=C sort
 }
 
 send_() {
@@ -258,7 +258,7 @@ sweep_() {
   find "$MAIL" -mindepth 2 -maxdepth 2 -name '.touched' 2>/dev/null | while IFS= read -r t; do
     first=$(head -n 1 "$t" | cut -f1)
     case "$first" in ''|*[!0-9]*) continue ;; esac
-    [ "$first" -lt "$day" ] || continue
+    [ "$first" -lt $((day - 86400)) ] || continue   # a day of slack: no rewrite every session start
     awk -F '\t' -v c="$day" '$1 >= c' "$t" > "$t.tmp.$$" && mv "$t.tmp.$$" "$t"
   done
   find "$MAIL" -mindepth 2 -maxdepth 2 -name '.warned' -mtime +1 -delete 2>/dev/null
@@ -267,7 +267,7 @@ sweep_() {
     cut=$(( $(date +%s) - LOG_DAYS * 86400 ))
     first=$(head -n 1 "$EVENTS" | cut -f1)
     case "$first" in ''|*[!0-9]*) ;; *)
-      [ "$first" -lt "$cut" ] &&
+      [ "$first" -lt $((cut - 86400)) ] &&
         awk -F '\t' -v c="$cut" '$1 >= c' "$EVENTS" > "$EVENTS.tmp.$$" && mv "$EVENTS.tmp.$$" "$EVENTS"
     esac
   fi
@@ -313,7 +313,7 @@ touched_() {
     case "$p" in .*) continue ;; esac
     [ "$p" = "$me" ] && continue
     # ENVIRON, not -v: -v processes backslash escapes in the value.
-    last=$(PG_KEY="$rp" awk -F '\t' -v s="$since" '$1 >= s && ($2 "\t" $3) == ENVIRON["PG_KEY"] { e = $1 } END { if (e) print e }' "$t")
+    last=$(PG_KEY="$rp" awk -F '\t' -v s="$since" '$1 ~ /^[0-9]+$/ && $1 >= s && ($2 "\t" $3) == ENVIRON["PG_KEY"] { e = $1 } END { if (e) print e }' "$t")
     [ -n "$last" ] || continue
     st=''; [ -f "$d/.status" ] && st=$(head -n 1 "$d/.status")
     printf '%s\t%s\t%s\n' "$p" "$last" "$st"

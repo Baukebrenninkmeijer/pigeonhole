@@ -5,11 +5,10 @@
 # agents nobody was running and peers sent them notes expecting a reply.
 # Ending a session backdates .joined past the roster horizon: it drops off
 # the board at once but stays addressable, and its next session start
-# re-joins it. The status is kept, prefixed, so `board` history still says
-# what it was last doing.
+# re-joins it. The status file is left as it was.
 #
-# Several sessions can share one worktree. session-start records each id in
-# .sessions, and only the last one to end backdates .joined; otherwise the
+# Several sessions can share one worktree. session-start creates one file per
+# session id in .sessions/, and only the last one to end backdates .joined; otherwise the
 # first to close would hide the others from the roster. With no session id
 # in the input, it backdates unconditionally.
 
@@ -25,11 +24,10 @@ ME=$("$PG" whoami 2>/dev/null) || exit 0
 BOX="$HOME/.pigeonhole/mail/$ME"
 [ -f "$BOX/.joined" ] || exit 0
 
-SID=$(printf '%s' "$IN" | grep -oE '"session_id"[ ]*:[ ]*"[^"]*"' | head -n 1 | sed 's/.*:[ ]*"//; s/"$//' | tr -c 'A-Za-z0-9._\n-' '-')
-if [ -n "$SID" ] && [ -f "$BOX/.sessions" ]; then
-  grep -vxF "$SID" "$BOX/.sessions" > "$BOX/.sessions.$$"
-  mv "$BOX/.sessions.$$" "$BOX/.sessions"
-  if [ -s "$BOX/.sessions" ]; then
+SID=$(printf '%s' "$IN" | grep -oE '"session_id"[ ]*:[ ]*"[^"]*"' | head -n 1 | sed 's/.*:[ ]*"//; s/"$//' | tr -c 'A-Za-z0-9\n-' '-')
+if [ -n "$SID" ] && [ -d "$BOX/.sessions" ]; then
+  rm -f "$BOX/.sessions/$SID"
+  if find "$BOX/.sessions" -type f 2>/dev/null | grep -q .; then
     "$PG" log end 2>/dev/null
     exit 0
   fi
