@@ -17,10 +17,29 @@ set -u
 PG="$(cd "$(dirname "$0")/../bin" 2>/dev/null && pwd)/pigeonhole"
 [ -x "$PG" ] || exit 0
 
+IN=$(cat)
+
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
-ME=$("$PG" join 2>/dev/null) || exit 0
+ME=$("$PG" whoami 2>/dev/null) || exit 0
 [ -n "$ME" ] || exit 0
+
+# Remember which sessions are open in this worktree, so session-end only takes
+# the agent off the roster when the last one closes. One file per session, so
+# concurrent starts never rewrite a shared file. A crashed session never ends,
+# and mail-notice.sh keeps a live one fresh, so files 3 days old or more go
+# (-mtime +2 matches 3 or more whole days).
+BOX="$HOME/.pigeonhole/mail/$ME"
+SID=$(printf '%s' "$IN" | grep -oE '"session_id"[ ]*:[ ]*"[^"]*"' | head -n 1 | sed 's/.*:[ ]*"//; s/"$//' | tr -c 'A-Za-z0-9\n-' '-')
+if [ -n "$SID" ]; then
+  [ -f "$BOX/.sessions" ] && rm -f "$BOX/.sessions"     # the old single-file format
+  mkdir -p "$BOX/.sessions" && touch "$BOX/.sessions/$SID"
+  find "$BOX/.sessions" -type f -mtime +2 -exec rm -f {} + 2>/dev/null
+fi
+
+# Join only after the session file exists, so a concurrent session-end cannot
+# see an empty .sessions and take the agent off the roster.
+"$PG" join >/dev/null 2>&1 || exit 0
 
 # Keep a stable path to the binary regardless of where the plugin was
 # installed, so SKILL.md can name one path that is true on every machine and
@@ -32,7 +51,19 @@ fi
 
 "$PG" sweep 2>/dev/null
 
-N=$("$PG" check 2>/dev/null | wc -l | tr -d ' ')
+UNREAD=$("$PG" check 2>/dev/null)
+N=$(printf '%s' "$UNREAD" | grep -c .)
+
+# Mark what this session was told about, so mail-notice.sh does not announce
+# the same messages again on the first prompt.
+if [ -n "$UNREAD" ]; then
+  printf '%s\n' "$UNREAD" | sed 's|.*/||' | LC_ALL=C sort > "$BOX/.notified"
+  # Date the marker to the newest message it covers, so mail landing after
+  # this listing is always newer than it (mail-notice.sh's fast path). Never
+  # later than now: a future-dated message must not silence later arrivals.
+  NEWEST=$(printf '%s\n' "$UNREAD" | tr '\n' '\0' | xargs -0 ls -t 2>/dev/null | head -n 1)
+  [ -z "$NEWEST" ] || [ "$NEWEST" -nt "$BOX/.notified" ] || touch -r "$NEWEST" "$BOX/.notified" 2>/dev/null
+fi
 
 BOARD=$("$PG" board 2>/dev/null)
 

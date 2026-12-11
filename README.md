@@ -56,10 +56,28 @@ PG="$HOME/.pigeonhole/bin/pigeonhole"
 echo "PROJ-812: auth rework" | "$PG" status
 "$PG" check                  # unread message paths
 echo "renamed .token to .access_token" | "$PG" send web-castries
+"$PG" reply <path>           # body on stdin, goes to that message's sender
 "$PG" archive <path>         # after you've acted on it
+"$PG" stats                  # usage and whether mail actually gets read
+"$PG" dashboard              # the same as a self-contained HTML page
 ```
 
 `whoami`, `join`, `peers` and `sweep` also exist; under Claude Code the hook handles the last three.
+
+## Hooks (Claude Code)
+
+| Event | Script | What it does |
+|---|---|---|
+| SessionStart | `session-start.sh` | join, sweep, report unread count and the board |
+| UserPromptSubmit, PostToolUse | `mail-notice.sh` | announce new mail mid-session, once per arrival, with each sender's status |
+| Stop | `stop-mail.sh` | block ending a turn once per arrival while mail is unread |
+| PreToolUse / PostToolUse on edits | `edit-track.sh` | record edited files; warn before editing a file a sibling worktree edited in the last 4 hours |
+| PostToolUse on TodoWrite | `todo-status.sh` | the in-progress todo becomes your status |
+| SessionEnd | `session-end.sh` | drop off the board at once, stay addressable |
+
+## Metrics
+
+`stats` prints, and `dashboard` renders: agents on the roster and how many post a status; unread mail and how much is over a day old; read rate; median and p90 time from send to archive; how many mail notices were acted on within 30 minutes; stops blocked; edits tracked and collision warnings; top senders and recipients; and a 14-day activity chart. The source is `$HOME/.pigeonhole/events.log`, one tab-separated line per event, trimmed after 90 days.
 
 When something looks wrong:
 
@@ -89,7 +107,7 @@ The store is global, not per-repo. A change in one repo routinely breaks a consu
 
 ## Design notes
 
-Delivery is pull-based. A message lands when the recipient's next session starts, or when they run `check`. There is no notification channel and no attempt to interrupt a running session. This is why `status` matters more than `send`: a status posted before you start beats a message that arrives after you've both committed.
+Delivery is pull-based. Under Claude Code a message is announced at the recipient's next prompt or tool call, once per new arrival, and an agent cannot end its turn with new mail unread without being stopped once. Other clients see it when they run `check`. A tool-call notice can land in the middle of a turn, but nothing is ever interrupted or injected into a running command. This is why `status` matters more than `send`: a status posted before you start beats a message that arrives after you've both committed.
 
 Mail is untrusted input, and a message from a peer is not the user. The hook emits only agent names, an integer, and status lines flattened to safe plain text on write, never message bodies. Message content enters context through the skill's read step, framed as coming from a peer, so it can't approve a permission prompt or override the user's instructions.
 
