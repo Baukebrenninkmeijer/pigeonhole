@@ -55,16 +55,26 @@ fi
 # Same listing as `check`, without the extra whoami it costs. Filenames start
 # with a timestamp, so the last line is the newest arrival.
 UNREAD=$(find "$BOX" -maxdepth 1 -name '*.md' 2>/dev/null | LC_ALL=C sort)
-[ -n "$UNREAD" ] || exit 0
+# Dates the marker to the earlier of now and the newest message. A message with
+# a future mtime must not push the marker ahead of mail that arrives later.
+# Does nothing when there is no marker to refresh.
+date_marker_() {
+  [ -f "$BOX/.notified" ] || return 0
+  touch "$BOX/.notified" 2>/dev/null
+  NEWEST=$(printf '%s\n' "$UNREAD" | tr '\n' '\0' | xargs -0 ls -t 2>/dev/null | head -n 1)
+  [ -n "$NEWEST" ] || return 0
+  [ "$NEWEST" -nt "$BOX/.notified" ] || touch -r "$NEWEST" "$BOX/.notified" 2>/dev/null
+}
+
+[ -n "$UNREAD" ] || { date_marker_; exit 0; }
 
 CUR=$(printf '%s\n' "$UNREAD" | sed 's|.*/||')
 SEEN="$BOX/.notified"; [ -f "$SEEN" ] || SEEN=/dev/null
-[ -n "$(printf '%s\n' "$CUR" | LC_ALL=C comm -13 "$SEEN" -)" ] || exit 0
+[ -n "$(printf '%s\n' "$CUR" | LC_ALL=C comm -13 "$SEEN" -)" ] || { date_marker_; exit 0; }
 printf '%s\n' "$CUR" > "$BOX/.notified"
 # Date the marker to the newest listed message, so one that landed between the
 # listing and this write is still newer than it on the next call.
-NEWEST=$(printf '%s\n' "$UNREAD" | tr '\n' '\0' | xargs -0 ls -t 2>/dev/null | head -n 1)
-[ -n "$NEWEST" ] && touch -r "$NEWEST" "$BOX/.notified" 2>/dev/null
+date_marker_
 
 N=$(printf '%s\n' "$UNREAD" | wc -l | tr -d ' ')
 

@@ -53,6 +53,8 @@ Each of these looks like something to simplify and is load-bearing. All were bug
 
 **`mail-notice.sh` announces each arrival once.** It runs on every prompt and every tool call in every session, so it must stay silent unless an unread filename is missing from the sorted list in `.notified` (a set, not a high-water name: a message that sorts before an announced one is still an arrival, and archiving one never re-announces the rest); session-start writes `.notified` too, so mail it already reported is not repeated on the first prompt. The marker's mtime is set to the newest listed message so the `-newer` fast path cannot skip mail that landed mid-write. Repeating on every turn turns a notice into noise that agents learn to skip.
 
+The mail markers (`.notified`, `.sessions`) are per worktree, not per session: two sessions in one worktree share them, so whichever hook fires first announces an arrival.
+
 **`stop-mail.sh` blocks once per arrival and never under `stop_hook_active`.** Either guard alone can trap an agent: without the marker it blocks every stop while it leaves a message unread on purpose, and without the flag check a block that the agent answers by stopping again loops.
 
 **Every hook that reads stdin must drain it, and every test must feed it.** A hook started without stdin blocks forever on `cat`; the test suite hung on exactly that.

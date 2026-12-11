@@ -200,10 +200,13 @@ send_() {
   # bash/zsh-ism; under a strict POSIX sh it degrades to 0 and only $$ remains.)
   f="$MAIL/$to/$(date +%Y%m%d-%H%M%S)-${RANDOM:-0}-$$-$me.md"
   [ -e "$f" ] && die "filename collision, retry"
+  # Write under a dotted name, then rename: hooks list *.md and must never see
+  # a half-written message.
+  tmp="$MAIL/$to/.$(basename "$f").tmp"
   {
     printf -- '---\nfrom: %s\nat: %s\n---\n\n' "$me" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     cat
-  } > "$f" || die "write failed"
+  } > "$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; die "write failed"; }
   log_ send "$to/$(basename "$f")"
   printf '%s\n' "$f"
 }
