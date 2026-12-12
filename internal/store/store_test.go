@@ -1,6 +1,8 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -274,9 +276,6 @@ func asClaimed(err error, ec **ErrClaimed) bool {
 
 func TestSearchAndThread(t *testing.T) {
 	s := openT(t, t.TempDir())
-	if !s.FTS {
-		t.Log("FTS5 unavailable; testing the LIKE fallback only")
-	}
 	now := time.Now().Unix()
 	must(t, s.Join("a-a", "", "", "", now))
 	must(t, s.Join("b-b", "", "", "", now))
@@ -286,16 +285,13 @@ func TestSearchAndThread(t *testing.T) {
 	s.Send("b-b", "c-c", "", "token secrets for c only", 0, now, "")
 	must(t, s.Archive(q, "a-a", "", now))
 
-	for _, fts := range []bool{s.FTS, false} {
-		s.FTS = fts
-		hits, err := s.Search("a-a", "token", 10)
-		must(t, err)
-		if len(hits) != 1 || hits[0].ID != q {
-			t.Fatalf("fts=%v: search = %+v (archived mail must be found, others' must not)", fts, hits)
-		}
-		if _, err := s.Search("a-a", `"unbalanced AND (`, 10); err != nil {
-			t.Fatalf("fts=%v: odd input must not be a syntax error: %v", fts, err)
-		}
+	hits, err := s.Search("a-a", "token", 10)
+	must(t, err)
+	if len(hits) != 1 || hits[0].ID != q {
+		t.Fatalf("search = %+v (archived mail must be found, others' must not)", hits)
+	}
+	if _, err := s.Search("a-a", `"unbalanced AND (`, 10); err != nil {
+		t.Fatalf("odd input must not be a syntax error: %v", err)
 	}
 	th, err := s.Thread(r, "a-a")
 	must(t, err)
@@ -444,5 +440,131 @@ func TestReportFunnelNested(t *testing.T) {
 	}
 	if store := Median(r.ReplyLatency); store != 400 {
 		t.Fatalf("time to reply %d, want 400", store)
+	}
+}
+
+// FTS5 ships in every modernc.org/sqlite build, which is why search has no
+// substring fallback. If a dependency bump ever drops it, this fails first.
+func TestFTS5AlwaysPresent(t *testing.T) {
+	s := openT(t, t.TempDir())
+	var used int
+	must(t, s.DB.QueryRow(`SELECT sqlite_compileoption_used('ENABLE_FTS5')`).Scan(&used))
+	if used != 1 {
+		t.Fatal("this SQLite build has no FTS5")
+	}
+	if _, err := s.DB.Exec(`SELECT count(*) FROM messages_fts`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The legacy import belongs to database creation only. A database that
+// already has a version never imports at Open, and a later schema version is
+// reached through its stepwise migration instead.
+func TestLegacyImportOnlyAtVersionZeroAndStepwiseUpgrades(t *testing.T) {
+	home := t.TempDir()
+	s := openT(t, home) // no mail/ yet: schema v1, nothing imported
+	s.Close()
+	writeLegacy(t, home)
+	s = openT(t, home)
+	if s.Migrated != nil {
+		t.Fatal("legacy import ran against an existing database")
+	}
+	var n int
+	must(t, s.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&n))
+	if n != 0 {
+		t.Fatalf("%d messages imported at open", n)
+	}
+	s.Close()
+
+	old, oldUp := schemaVer, upgrades
+	t.Cleanup(func() { schemaVer, upgrades = old, oldUp })
+	schemaVer = old + 2
+	ran := []int{}
+	upgrades = map[int]func(*sql.Tx) error{
+		old: func(tx *sql.Tx) error {
+			ran = append(ran, old)
+			_, err := tx.Exec(`INSERT INTO meta (key, value) VALUES ('step1', 'x')`)
+			return err
+		},
+		old + 1: func(tx *sql.Tx) error { ran = append(ran, old+1); return nil },
+	}
+	s = openT(t, home)
+	if s.Migrated != nil {
+		t.Fatal("upgrade re-ran the legacy import")
+	}
+	if len(ran) != 2 || ran[0] != old || ran[1] != old+1 || s.Meta("step1") != "x" {
+		t.Fatalf("steps run = %v", ran)
+	}
+	var v int
+	must(t, s.DB.QueryRow(`PRAGMA user_version`).Scan(&v))
+	if v != old+2 {
+		t.Fatalf("user_version = %d", v)
+	}
+	s.Close()
+	openT(t, home) // already current: no step runs again
+	if len(ran) != 2 {
+		t.Fatalf("steps ran again: %v", ran)
+	}
+}
+
+// A first-ever Open from many processes at once: the init lock serialises
+// creation. (The e2e suite does the same with real processes.)
+func TestConcurrentFirstOpenNoLegacy(t *testing.T) {
+	home := t.TempDir()
+	var wg sync.WaitGroup
+	for i := 0; i < 25; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := Open(home)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer s.Close()
+			if err := s.Join(fmt.Sprintf("a-%d", i), "", "", "", time.Now().Unix()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestNeedsInit(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(HoleDir(home), DBName)
+	if !needsInit(path) {
+		t.Fatal("a missing file needs init")
+	}
+	s := openT(t, home)
+	s.Close() // last connection closed: WAL checkpointed into the header
+	if needsInit(path) {
+		t.Fatal("a created database does not need init")
+	}
+}
+
+func TestIsBusy(t *testing.T) {
+	if IsBusy(nil) || IsBusy(errors.New("boom")) {
+		t.Fatal("false positive")
+	}
+	if !IsBusy(errors.New("database is locked (5) (SQLITE_BUSY)")) {
+		t.Fatal("busy text not recognised")
+	}
+}
+
+// Notices without a session id cannot be attributed, so they are neither
+// "acted on" nor "ignored": they leave the metric alone.
+func TestNoticesWithoutSessionAreNotUnacted(t *testing.T) {
+	s := openT(t, t.TempDir())
+	now := time.Now().Unix()
+	must(t, s.Join("a-a", "", "", "", now))
+	must(t, s.Log("notify", "a-a", "", 0, "prompt", now-100))      // no session: excluded
+	must(t, s.Log("notify", "a-a", "sess-1", 0, "prompt", now-90)) // session, never acted on
+	must(t, s.Log("notify", "a-a", "sess-2", 0, "prompt", now-80)) // session, then read
+	must(t, s.Log("read", "a-a", "sess-2", 1, "", now-70))
+	r, err := s.Report(now)
+	must(t, err)
+	if r.NoticesWithSession != 2 || r.NoticesUnacted != 1 {
+		t.Fatalf("with session %d, unacted %d; want 2 and 1", r.NoticesWithSession, r.NoticesUnacted)
 	}
 }

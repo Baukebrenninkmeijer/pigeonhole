@@ -9,15 +9,17 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite" // registers the "sqlite" driver
+	"modernc.org/sqlite" // registers the "sqlite" driver
 )
 
 // Horizons, in seconds. Each mirrors a constant of the shell version.
@@ -34,8 +36,33 @@ const (
 	SessionTouch = 10 * 60  // the hot path refreshes a session's seen_at at most this often
 	MaxBody      = 1 << 20  // a message body larger than this is refused
 	BusyTimeout  = 5000     // ms to wait for the write lock before failing
-	schemaVer    = 1        // PRAGMA user_version once the schema below exists
+	HookBusy     = 300      // ms a hook waits for the write lock before skipping quietly
 	DBName       = "pigeonhole.db"
+)
+
+// schemaVer is the PRAGMA user_version once the schema below exists. A fresh
+// database gets the newest schema in one go (and the legacy import, once);
+// an older one is brought forward one step at a time through upgrades.
+var schemaVer = 1
+
+// upgrades[n] migrates a database at user_version n to n+1, inside the
+// transaction that bumps the version. Version 1 is the first schema, so the
+// table starts empty; the first schema change adds upgrades[1].
+var upgrades = map[int]func(*sql.Tx) error{}
+
+// OpenOptions tune how long a caller is willing to wait.
+type OpenOptions struct {
+	BusyMS   int           // per-statement wait for a lock, in ms
+	Retry    time.Duration // how long open itself retries on SQLITE_BUSY
+	InitWait time.Duration // how long to wait for the first-creation lock
+}
+
+var (
+	// CLIOptions are for commands a person or agent runs and can wait on.
+	CLIOptions = OpenOptions{BusyMS: BusyTimeout, Retry: 2 * time.Second, InitWait: 10 * time.Second}
+	// HookOptions are for hooks, which run after every tool call and must
+	// never stall a session: a short wait, then skip quietly.
+	HookOptions = OpenOptions{BusyMS: HookBusy, Retry: HookBusy * time.Millisecond, InitWait: time.Second}
 )
 
 // ErrNoDB is returned by OpenExisting when nothing has created the store yet.
@@ -46,7 +73,6 @@ type Store struct {
 	DB   *sql.DB
 	Dir  string // $HOME/.pigeonhole
 	Path string // the database file
-	FTS  bool   // whether full-text search is available
 	// Migrated is set when this Open imported a legacy mail/ tree.
 	Migrated *MigrationResult
 }
@@ -57,29 +83,92 @@ func HoleDir(home string) string { return filepath.Join(home, ".pigeonhole") }
 // Open opens (creating if needed) the store under home. A fresh database is
 // given its schema and, if a legacy $HOME/.pigeonhole/mail tree exists, the
 // legacy files are imported in the same transaction.
-func Open(home string) (*Store, error) {
+func Open(home string) (*Store, error) { return OpenWith(home, CLIOptions) }
+
+// OpenWith is Open with explicit waiting limits.
+func OpenWith(home string, o OpenOptions) (*Store, error) {
 	dir := HoleDir(home)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("cannot create %s: %w", dir, err)
 	}
-	return open(dir)
+	return open(dir, o)
 }
 
 // OpenExisting opens the store only if its file exists. Hooks use it so that
 // a client that never joined does not get a database created behind its back.
-func OpenExisting(home string) (*Store, error) {
+func OpenExisting(home string) (*Store, error) { return OpenExistingWith(home, CLIOptions) }
+
+// OpenExistingWith is OpenExisting with explicit waiting limits.
+func OpenExistingWith(home string, o OpenOptions) (*Store, error) {
 	dir := HoleDir(home)
 	if _, err := os.Stat(filepath.Join(dir, DBName)); err != nil {
 		return nil, ErrNoDB
 	}
-	return open(dir)
+	return open(dir, o)
 }
 
-func open(dir string) (*Store, error) {
+func open(dir string, o OpenOptions) (*Store, error) {
 	path := filepath.Join(dir, DBName)
+	if needsInit(path) {
+		// Many processes starting on a fresh HOME at once all try to switch
+		// the file to WAL and create the schema; SQLite answers some of them
+		// SQLITE_BUSY at once instead of waiting. One creator at a time, and
+		// the rest find the finished database.
+		unlock, err := lockInit(dir, o.InitWait)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+	}
+	deadline := time.Now().Add(o.Retry)
+	for {
+		s, err := openOnce(dir, path, o.BusyMS)
+		if err == nil || !IsBusy(err) || !time.Now().Before(deadline) {
+			return s, err
+		}
+		time.Sleep(jitter())
+	}
+}
+
+// jitter is a short random pause, so processes that collided do not collide
+// again in lockstep.
+func jitter() time.Duration { return time.Duration(5+rand.Intn(30)) * time.Millisecond }
+
+// IsBusy reports whether err is SQLite saying another connection holds a lock.
+func IsBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		c := se.Code() & 0xff
+		return c == 5 || c == 6 // SQLITE_BUSY, SQLITE_LOCKED
+	}
+	m := err.Error()
+	return strings.Contains(m, "SQLITE_BUSY") || strings.Contains(m, "database is locked")
+}
+
+// needsInit reports whether the database file is missing or has user_version
+// 0, read straight from the header (bytes 60-63). In WAL mode the header can
+// lag behind the log until a checkpoint, which only errs towards taking the
+// creation lock; a non-zero value is never wrong, versions only grow.
+func needsInit(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	var h [64]byte
+	if n, _ := f.ReadAt(h[:], 0); n < len(h) {
+		return true
+	}
+	return binary.BigEndian.Uint32(h[60:64]) == 0
+}
+
+func openOnce(dir, path string, busyMS int) (*Store, error) {
 	q := url.Values{}
 	// busy_timeout first: switching to WAL needs a lock and must wait for it.
-	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout))
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyMS))
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_txlock", "immediate")
@@ -123,7 +212,6 @@ func (s *Store) ensureSchema() error {
 		return err
 	}
 	if v == schemaVer {
-		s.FTS = s.meta("fts") == "1"
 		return nil
 	}
 	if v > schemaVer {
@@ -135,38 +223,57 @@ func (s *Store) ensureSchema() error {
 			return err
 		}
 		if v == schemaVer {
-			var f string
-			tx.QueryRow("SELECT value FROM meta WHERE key='fts'").Scan(&f)
-			s.FTS = f == "1"
 			return nil
 		}
-		for _, stmt := range schema {
-			if _, err := tx.Exec(stmt); err != nil {
-				return fmt.Errorf("schema: %w\n%s", err, stmt)
+		if v == 0 {
+			if err := s.createSchema(tx); err != nil {
+				return err
+			}
+		} else {
+			// An existing database moves forward one version at a time. The
+			// legacy import is not part of this: it ran once, when the
+			// database was created.
+			for ; v < schemaVer; v++ {
+				up := upgrades[v]
+				if up == nil {
+					return fmt.Errorf("no migration from schema %d to %d", v, v+1)
+				}
+				if err := up(tx); err != nil {
+					return fmt.Errorf("migrating schema %d to %d: %w", v, v+1, err)
+				}
 			}
 		}
-		s.FTS = true
-		for _, stmt := range ftsSchema {
-			if _, err := tx.Exec(stmt); err != nil {
-				s.FTS = false // a build without FTS5 falls back to LIKE
-				break
-			}
-		}
-		fts := "0"
-		if s.FTS {
-			fts = "1"
-		}
-		if _, err := tx.Exec("INSERT OR REPLACE INTO meta(key, value) VALUES('fts', ?)", fts); err != nil {
-			return err
-		}
-		res, err := migrateLegacy(tx, s.Dir, time.Now().Unix())
-		if err != nil {
-			return fmt.Errorf("importing %s: %w", filepath.Join(s.Dir, "mail"), err)
-		}
-		s.Migrated = res
-		_, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVer))
+		_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVer))
 		return err
 	})
+}
+
+// createSchema builds the newest schema in an empty database and imports the
+// shell version's mail/ tree, exactly once: only a database at user_version 0
+// gets here.
+func (s *Store) createSchema(tx *sql.Tx) error {
+	for _, stmt := range schema {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("schema: %w\n%s", err, stmt)
+		}
+	}
+	for _, stmt := range ftsSchema {
+		if _, err := tx.Exec(stmt); err != nil {
+			// modernc.org/sqlite always ships FTS5 (a test checks), so this
+			// is a broken build, not something to paper over.
+			return fmt.Errorf("full-text search schema: %w", err)
+		}
+	}
+	now := time.Now().Unix()
+	if _, err := tx.Exec("INSERT OR REPLACE INTO meta(key, value) VALUES('created_at', ?)", fmt.Sprint(now)); err != nil {
+		return err
+	}
+	res, err := migrateLegacy(tx, s.Dir, now)
+	if err != nil {
+		return fmt.Errorf("importing %s: %w", filepath.Join(s.Dir, "mail"), err)
+	}
+	s.Migrated = res
+	return nil
 }
 
 func (s *Store) meta(key string) string {
