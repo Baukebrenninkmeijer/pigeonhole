@@ -70,10 +70,12 @@ func (a *App) Hook(args []string) (code int) {
 	}
 	var s *store.Store
 	var err error
+	// Hooks wait a few hundred milliseconds for the database, not seconds:
+	// when it is busy they skip quietly and the next hook catches up.
 	if event == "session-start" {
-		s, err = a.db()
+		s, err = a.dbWith(store.HookOptions)
 	} else {
-		s, err = store.OpenExisting(a.Home)
+		s, err = store.OpenExistingWith(a.Home, store.HookOptions)
 		a.store = s
 	}
 	if err != nil || s == nil {
@@ -96,9 +98,6 @@ func (a *App) Hook(args []string) (code int) {
 		_, err = s.EndSession(w.Name, in.SessionID, a.now())
 	}
 	a.debug(err)
-	// Duration is measured inside the process, so it excludes process start
-	// and the launcher. One counter upsert; see store.RecordHook.
-	a.debug(s.RecordHook(event, float64(time.Since(start).Microseconds())/1000, a.now()))
 	if out != nil {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
@@ -107,6 +106,10 @@ func (a *App) Hook(args []string) (code int) {
 			a.Stdout.Write(buf.Bytes())
 		}
 	}
+	// Hook health: duration measured inside the process, so it excludes
+	// process start and the launcher. One counter upsert, written after the
+	// output and best effort; see store.RecordHook.
+	a.debug(s.RecordHook(event, float64(time.Since(start).Microseconds())/1000, a.now()))
 	return 0
 }
 
@@ -199,6 +202,9 @@ func (a *App) ensureLink() {
 		return
 	}
 	link := filepath.Join(store.HoleDir(a.Home), "bin", "pigeonhole")
+	if filepath.Dir(target) == filepath.Dir(link) {
+		return // the launcher run as its own link: never link the link to itself
+	}
 	if cur, err := os.Readlink(link); err == nil && cur == target {
 		return
 	}
@@ -269,8 +275,9 @@ func (a *App) todoStatus(s *store.Store, w identity.Who, in hookInput) {
 }
 
 // mailNotice announces new mail once per arrival. It runs on every prompt
-// and after every tool call, so the common case, nothing new, is a single
-// read that never takes the write lock.
+// and after every tool call, so the common case, nothing new, is two reads
+// and no announcement. Around it the hook adds a session refresh at most
+// every SessionTouch seconds and one hook_stats counter, the only writes.
 func (a *App) mailNotice(s *store.Store, w identity.Who, in hookInput, channel string) (any, error) {
 	// A subagent's context is not the one to tell, and announcing there
 	// would use up the arrival.
