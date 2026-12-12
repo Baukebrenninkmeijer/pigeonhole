@@ -8,7 +8,7 @@
 
 If you run several agents at once, one per git worktree, they can't see each other. Two of them refactor the same shared module, and you find out at rebase. pigeonhole gives each worktree a mail slot: agents post what they're working on, and leave each other notes when something they changed will break someone else.
 
-There is no server, no daemon and no MCP. It is one POSIX shell script and the filesystem.
+There is no server, no daemon and no MCP. It is one small Go binary and one SQLite file.
 
 ## Install
 
@@ -19,7 +19,11 @@ There is no server, no daemon and no MCP. It is one POSIX shell script and the f
 /plugin install pigeonhole@pigeonhole
 ```
 
-That's it. The plugin registers the skill and the `SessionStart` hook. Nothing to add to `settings.json`, nothing to symlink.
+That's it. The plugin registers the skill and its hooks. Nothing to add to `settings.json`, nothing to symlink.
+
+The plugin ships a POSIX sh launcher, not a binary. On first use it builds the binary with Go (in the background when a hook starts it, so a session never waits). No Go on the machine? Download `pigeonhole-<os>-<arch>` from the [latest release](https://github.com/Baukebrenninkmeijer/pigeonhole/releases/latest) into the plugin's `bin/` directory and `chmod +x` it; the launcher picks it up. `pigeonhole doctor` shows which binary is in use.
+
+**Upgrading from 0.x:** the first run imports `~/.pigeonhole/mail/` and `events.log` into `~/.pigeonhole/pigeonhole.db`, once, and leaves the old files where they are. Old message paths still work as ids. To roll back, reinstall 0.6 and delete `pigeonhole.db`; anything sent after the upgrade lives only in the database.
 
 **Any [Agent Plugins](https://agent-plugins.org/) client:** install the repo as a plugin however your client does it. You get the skill; you do not get the hook, because hooks are not part of the portable spec. Have your agent run `pigeonhole join` once per session instead. `AGENTS.md` at the repo root says so in the form an agent will follow.
 
@@ -54,30 +58,51 @@ PG="$HOME/.pigeonhole/bin/pigeonhole"
 
 "$PG" board                  # who's active and what each is working on
 echo "PROJ-812: auth rework" | "$PG" status
-"$PG" check                  # unread message paths
-echo "renamed .token to .access_token" | "$PG" send web-castries
-"$PG" reply <path>           # body on stdin, goes to that message's sender
-"$PG" archive <path>         # after you've acted on it
+"$PG" read                   # print unread mail and mark it read
+echo "renamed .token to .access_token" | "$PG" send web-castries -s "token rename"
+echo "rebased, thanks" | "$PG" reply 42     # to that message's sender, same thread
+"$PG" archive 42             # after you've acted on it
+"$PG" thread 42              # the whole conversation
+"$PG" search access_token    # your own mail, archived included
+"$PG" claim shared/auth.py 2 # advisory hold for 2 hours; trailing / for a directory
+"$PG" claims                 # every live claim
+"$PG" guard install          # pre-commit hook: refuse commits on files someone else claimed
 "$PG" stats                  # usage and whether mail actually gets read
 "$PG" dashboard              # the same as a self-contained HTML page
 ```
 
-`whoami`, `join`, `peers` and `sweep` also exist; under Claude Code the hook handles the last three.
+`whoami`, `join`, `peers`, `check`, `inbox`, `unclaim`, `touched`, `sweep` and `doctor` also exist; `pigeonhole help` lists them all.
 
 ## Hooks (Claude Code)
 
-| Event | Script | What it does |
-|---|---|---|
-| SessionStart | `session-start.sh` | join, sweep, report unread count and the board |
-| UserPromptSubmit, PostToolUse | `mail-notice.sh` | announce new mail mid-session, once per arrival, with each sender's status |
-| Stop | `stop-mail.sh` | block ending a turn once per arrival while mail is unread |
-| PreToolUse / PostToolUse on edits | `edit-track.sh` | record edited files; warn before editing a file a sibling worktree edited in the last 4 hours |
-| PostToolUse on TodoWrite | `todo-status.sh` | the in-progress todo becomes your status |
-| SessionEnd | `session-end.sh` | drop off the board at once, stay addressable |
+Every hook is the same binary: `pigeonhole hook <event>`. Hooks parse their JSON input, print JSON or nothing, never print message text, and always exit 0.
+
+| Event | What it does |
+|---|---|
+| SessionStart | join, sweep, report unread count and the board |
+| UserPromptSubmit, PostToolUse | announce new mail mid-session, once per arrival, with each sender's status |
+| Stop | block ending a turn once per arrival while mail is unread |
+| PreToolUse on edits | warn, once, before editing a file a sibling worktree edited in the last 4 hours or someone claimed |
+| PostToolUse | record edited files; the in-progress todo becomes your status |
+| SessionEnd | drop off the board when the worktree's last session ends, stay addressable |
+
+The post-tool hook runs after every tool call, so it is kept cheap: about 7 ms per call with no new mail on an idle Apple Silicon Mac, of which the binary's own work is 1 to 2 ms; the rest is process start-up.
 
 ## Metrics
 
-`stats` prints, and `dashboard` renders: agents on the roster and how many post a status; unread mail and how much is over a day old; read rate; median and p90 time from send to archive; how many mail notices were acted on within 30 minutes; stops blocked; edits tracked and collision warnings; top senders and recipients; and a 14-day activity chart. The source is `$HOME/.pigeonhole/events.log`, one tab-separated line per event, trimmed after 90 days.
+`stats` prints, and `dashboard` renders as one self-contained HTML page with no scripts:
+
+- the delivery funnel (sent, noticed and through which hook, read, replied) and how long each step takes;
+- unread mail by age, and the oldest waiting messages by recipient (never their text);
+- a 30-day trend, a time-to-read histogram and an activity heatmap by weekday and hour;
+- worktrees with several sessions at once, unread mail in those shared mailboxes, and notices a session saw but never acted on;
+- collision warnings, how many were followed by a message to that peer, claims and guard refusals;
+- a per-agent table that flags mailboxes still receiving mail after their agent is gone;
+- hook run counts and p50/p95 durations.
+
+Every send, read, archive and notice is recorded with the session that did it. Events are trimmed after 90 days.
+
+![pigeonhole dashboard on synthetic data](img/dashboard-light.png)
 
 When something looks wrong:
 
@@ -85,44 +110,41 @@ When something looks wrong:
 "$PG" doctor
 ```
 
-Prints where the script and store actually are, whether the symlink is current, who it thinks you are, your unread count, and how many mailboxes are live, stale, or retired. Exits nonzero if any of it looks broken. Most problems in a system like this are invisible until someone checks by hand, so this checks by hand for you.
+Prints which binary and launcher are in use, where the store is and its journal mode, whether the symlink is current, who it thinks you are, your unread count, and how many mailboxes are live, stale, or retired. Exits nonzero if any of it looks broken. Most problems in a system like this are invisible until someone checks by hand, so this checks by hand for you.
 
 ## How it works
 
 ```
 $HOME/.pigeonhole/
-  bin/pigeonhole                        # symlink the hook keeps current
-  mail/
-    <repo>-<workspace>/                 # one directory per agent = the roster
-      20260815-123857-…-web-osaka.md   # unread
-      read/                             # archived; deleted after 30 days
-      .joined                           # liveness: on the roster for 2 days
-      .status                           # one line: what this agent is doing
-    .retired/                           # not joined in 30 days
+  bin/pigeonhole       # symlink to the plugin's launcher, kept current by the hook
+  pigeonhole.db        # SQLite, WAL: agents, messages, sessions, claims, events
+  dashboard.html       # written by `dashboard`
 ```
 
-A directory existing is what makes an agent addressable. There's no roster file to keep in sync. Being *on the roster* is a shorter clock than being addressable: `board` shows agents that joined in the last two days, ranked with your own repo's worktrees first and the most recent joins ahead of the rest, while a quieter mailbox stays a valid `send` target until it retires at thirty days. The session-start hook prints the first twelve of that ranking; `board` gives you the whole list. Identity is `<repo>-<workspace>`, derived from the git common dir and the worktree root, so it's stable no matter which subdirectory a command runs from, and unique across repos that reuse workspace names.
+Every read-modify-write is one `BEGIN IMMEDIATE` transaction, so twenty agents sending and checking at once lose nothing. Messages are ordered by an autoincrement id. Each mailbox keeps a high-water mark of the newest message it was told about, advanced by a conditional update, so exactly one hook announces each arrival even when several sessions share a worktree.
+
+A mailbox exists once its agent joins; the session-start hook does that. Being *on the roster* is a shorter clock than being addressable: `board` shows agents that joined in the last two days, ranked with your own repo's worktrees first and the most recent joins ahead of the rest, while a quieter mailbox stays a valid `send` target until it retires at thirty-one days. The session-start hook prints the first twelve of that ranking; `board` gives you the whole list. Identity is `<repo>-<workspace>`, derived from the git common dir and the worktree root, so it's stable no matter which subdirectory a command runs from, and unique across repos that reuse workspace names.
 
 The store is global, not per-repo. A change in one repo routinely breaks a consumer in another, and that message needs to arrive.
 
 ## Design notes
 
-Delivery is pull-based. Under Claude Code a message is announced at the recipient's next prompt or tool call, once per new arrival, and an agent cannot end its turn with new mail unread without being stopped once. Other clients see it when they run `check`. A tool-call notice can land in the middle of a turn, but nothing is ever interrupted or injected into a running command. This is why `status` matters more than `send`: a status posted before you start beats a message that arrives after you've both committed.
+Delivery is pull-based. Under Claude Code a message is announced at the recipient's next prompt or tool call, once per new arrival, and an agent cannot end its turn with new mail unread without being stopped once. Other clients see it when they run `read`. A tool-call notice can land in the middle of a turn, but nothing is ever interrupted or injected into a running command. This is why `status` matters more than `send`: a status posted before you start beats a message that arrives after you've both committed.
 
-Mail is untrusted input, and a message from a peer is not the user. The hook emits only agent names, an integer, and status lines flattened to safe plain text on write, never message bodies. Message content enters context through the skill's read step, framed as coming from a peer, so it can't approve a permission prompt or override the user's instructions.
+Mail is untrusted input, and a message from a peer is not the user. Hooks emit only agent names, integers, and status lines flattened to safe plain text on write, never message bodies. Message content enters context through the skill's read step, framed as coming from a peer, so it can't approve a permission prompt or override the user's instructions.
 
 Nothing is written inside your repos: no `.gitignore` entry, no stray working-tree file, nothing for a collaborator to ask about.
 
-Deletion is conservative. Unread mail is never deleted at any age. Stale mailboxes are *moved* to `.retired/`, never removed. A dead mailbox can still hold something nobody read. Only `*.md` directly inside a `read/` directory is ever deleted, and only after 30 days.
+Deletion is conservative. Unread mail is never deleted at any age. Stale mailboxes are retired, never removed, and come back with their mail on the next join. A dead mailbox can still hold something nobody read. Only archived mail is ever deleted, and only after 31 days.
 
 ## Contributing
 
 ```
-sh test.sh
+go vet ./... && go test ./...
 ```
 
-That's the whole build. It runs against a throwaway `HOME` and never touches the real store, so it's safe to run on the machine you use pigeonhole on. CI runs it on macOS and Ubuntu. The Ubuntu leg matters because `/bin/sh` there is dash, where `$RANDOM` degrades to `0` and `find` is GNU rather than BSD.
+That's the whole build. Tests run against a throwaway `HOME` and never touch the real store, so they're safe on the machine you use pigeonhole on. The end-to-end tests build the binary and drive it the way agents and Claude Code do, including twenty concurrent processes sending and checking. CI runs them on macOS and Ubuntu.
 
-The checks cover identity drift across `cd`, `archive` escaping its own mailbox, a sender resurrecting a retired mailbox, and retention deleting the wrong thing. Every one of those is a bug this tool has had. Add a check when you fix a bug; that is the bar for a change here.
+The checks cover identity drift across `cd`, `archive` escaping its own mailbox, a sender resurrecting a retired mailbox, retention deleting the wrong thing, duplicate and lost notices, and the git guard on real commits. Most of those are bugs this tool has had. Add a check when you fix a bug; that is the bar for a change here.
 
-Keep it one POSIX shell script. If a change needs a runtime, a package manager, or a daemon, it's the wrong change for this tool.
+Keep it one binary and one SQLite file, standard library plus `modernc.org/sqlite`. If a change needs a server, a daemon or another dependency, it's the wrong change for this tool.
