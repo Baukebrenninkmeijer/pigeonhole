@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	ctxpkg "context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Baukebrenninkmeijer/pigeonhole/internal/hub"
 	"github.com/Baukebrenninkmeijer/pigeonhole/internal/identity"
 	"github.com/Baukebrenninkmeijer/pigeonhole/internal/store"
 )
@@ -36,10 +39,10 @@ var hookEventNames = map[string]string{
 var editTools = map[string]bool{"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true}
 
 // Hook runs one Claude Code hook. It always returns 0 and is quiet on
-// failure: a broken pigeonhole must never block the user's session. It
-// prints only names, counts and already-sanitized status lines, never a
-// message body. Mail is untrusted input and enters context through the
-// skill's read step, where it is framed as coming from a peer.
+// failure: a broken pigeonhole or an unreachable hub must never block the
+// user's session. It prints only names, counts and already-sanitized status
+// lines, never a message body. Mail is untrusted input and enters context
+// through the skill's read step, where it is framed as coming from a peer.
 func (a *App) Hook(args []string) (code int) {
 	start := time.Now()
 	defer func() {
@@ -87,7 +90,7 @@ func (a *App) Hook(args []string) (code int) {
 	case "session-start":
 		out, err = a.hookSessionStart(s, w, in)
 	case "prompt":
-		out, err = a.mailNotice(s, w, in, "prompt")
+		out, err = a.mailNotice(s, w, in, "prompt", 0)
 	case "post-tool":
 		out, err = a.hookPostTool(s, w, in)
 	case "pre-tool":
@@ -113,6 +116,9 @@ func (a *App) Hook(args []string) (code int) {
 	return 0
 }
 
+// debug2 is debug for a call that also returns a value nobody needs.
+func (a *App) debug2(_ bool, err error) { a.debug(err) }
+
 func (a *App) debug(err error) {
 	if err != nil && a.Getenv("PIGEONHOLE_DEBUG") != "" {
 		fmt.Fprintf(a.Stderr, "pigeonhole hook: %v\n", err)
@@ -125,7 +131,8 @@ type hookSpecific struct {
 }
 
 type contextOut struct {
-	HookSpecificOutput hookSpecific `json:"hookSpecificOutput"`
+	SystemMessage      string        `json:"systemMessage,omitempty"`
+	HookSpecificOutput *hookSpecific `json:"hookSpecificOutput,omitempty"`
 }
 
 type blockOut struct {
@@ -133,8 +140,53 @@ type blockOut struct {
 	Reason   string `json:"reason"`
 }
 
-func context(event, msg string) contextOut {
-	return contextOut{hookSpecific{HookEventName: hookEventNames[event], AdditionalContext: msg}}
+func addContext(event, msg string) contextOut {
+	return contextOut{HookSpecificOutput: &hookSpecific{HookEventName: hookEventNames[event], AdditionalContext: msg}}
+}
+
+// notConfigured is what session-start shows the user when there is no hub
+// token: one line, once per session, and nothing from the other hooks.
+const notConfigured = "pigeonhole: hub not configured, run pigeonhole hub login"
+
+// hubUnread asks the hub for this worktree's unread count with a hook's
+// one-second deadline, and on success sends anything queued in the outbox,
+// within one more second. Every failure is returned for the debug log only.
+func (a *App) hubUnread(c *hub.Client, s *store.Store) (*hub.Unread, error) {
+	ctx, cancel := ctxpkg.WithTimeout(ctxpkg.Background(), hookTimeout)
+	u, err := c.Unread(ctx, a.as())
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if s.HasQueued() {
+		_, ferr := a.flush(c, s, hookTimeout)
+		if !errors.Is(ferr, errLeaseBusy) {
+			a.debug(ferr)
+		}
+	}
+	return u, nil
+}
+
+// senders renders the hub's sender names for hook output: folded to the
+// hub's safe alphabet again rather than trusted, at most five.
+func senders(from []string) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, f := range from {
+		f = hub.Name(f)
+		if f == "" || seen[f] {
+			continue
+		}
+		seen[f] = true
+		out = append(out, f)
+	}
+	if len(out) == 0 {
+		return "another agent"
+	}
+	if len(out) > 5 {
+		return strings.Join(out[:5], ", ") + fmt.Sprintf(" and %d more", len(out)-5)
+	}
+	return strings.Join(out, ", ")
 }
 
 // hookSessionStart joins, keeps the stable symlink current, sweeps, and tells
@@ -150,11 +202,20 @@ func (a *App) hookSessionStart(s *store.Store, w identity.Who, in hookInput) (an
 	if err := s.Sweep(w.Name, now); err != nil {
 		a.debug(err)
 	}
-	// Whatever this session is told about is not announced again on the
-	// first prompt.
-	n, err := s.MarkAnnounced(w.Name, in.SessionID, now)
-	if err != nil {
-		return nil, err
+	var out contextOut
+	unread, from := 0, ""
+	if c, err := a.hubClient(); err != nil {
+		out.SystemMessage = notConfigured
+	} else if u, err := a.hubUnread(c, s); err != nil {
+		a.debug(err) // unreachable: the board still gets shown
+	} else {
+		a.debug2(s.ClaimCheck(w.Name, now, 0))
+		// Whatever this session is told about is not announced again on
+		// the first prompt.
+		if u.Unread > 0 {
+			unread, from = u.Unread, senders(u.From)
+			a.debug(s.MarkAnnounced(w.Name, u.NewestID))
+		}
 	}
 	board, err := a.boardLines()
 	if err != nil {
@@ -174,12 +235,15 @@ func (a *App) hookSessionStart(s *store.Store, w identity.Who, in hookInput) (an
 	if len(board) > 12 {
 		list += fmt.Sprintf("; and %d more", len(board)-12)
 	}
-	if n.Unread == 0 && list == "" {
+	if unread == 0 && list == "" {
+		if out.SystemMessage != "" {
+			return out, nil
+		}
 		return nil, nil // no mail, nobody around: stay quiet
 	}
 	msg := fmt.Sprintf("pigeonhole: you are '%s'.", w.Name)
-	if n.Unread > 0 {
-		msg += fmt.Sprintf(" %d unread message(s). Invoke the pigeonhole skill to read and archive them before starting work.", n.Unread)
+	if unread > 0 {
+		msg += fmt.Sprintf(" %d unread message(s) from %s. Invoke the pigeonhole skill to read and archive them before starting work.", unread, from)
 	}
 	if list != "" {
 		// The ask comes before the roster: behind twelve lines of other
@@ -190,7 +254,8 @@ func (a *App) hookSessionStart(s *store.Store, w identity.Who, in hookInput) (an
 			msg += " If one of those lines touches a file you are about to change, tell that agent before you start: echo 'what you are about to change' | $HOME/.pigeonhole/bin/pigeonhole send <name>"
 		}
 	}
-	return context("session-start", msg), nil
+	out.HookSpecificOutput = addContext("session-start", msg).HookSpecificOutput
+	return out, nil
 }
 
 // ensureLink points $HOME/.pigeonhole/bin/pigeonhole at the launcher that
@@ -234,8 +299,13 @@ func (a *App) hookPostTool(s *store.Store, w identity.Who, in hookInput) (any, e
 			}
 		}
 	}
-	return a.mailNotice(s, w, in, "post-tool")
+	return a.mailNotice(s, w, in, "post-tool", postToolGap)
 }
+
+// postToolGap is how often, at most, the post-tool hook asks the hub. It runs
+// after every tool call of every session, so it shares one check a minute
+// per worktree; the prompt and stop hooks always ask.
+const postToolGap = 60
 
 func toolPath(raw json.RawMessage) string {
 	var ti struct {
@@ -267,67 +337,56 @@ func (a *App) todoStatus(s *store.Store, w identity.Who, in hookInput) {
 	for _, t := range ti.Todos {
 		if t.Status == "in_progress" {
 			if utf8.RuneCountInString(strings.TrimSpace(t.Content)) >= 10 {
+				old, _ := s.Agent(w.Name)
 				a.debug(s.SetStatus(w.Name, w.RepoKey, w.Top, t.Content, in.SessionID, a.now()))
+				if st := store.SanitizeStatus(t.Content); old == nil || old.Status != st {
+					a.postStatus(st, hookTimeout)
+				}
 			}
 			return
 		}
 	}
 }
 
-// mailNotice announces new mail once per arrival. It runs on every prompt
-// and after every tool call, so the common case, nothing new, is two reads
-// and no announcement. Around it the hook adds a session refresh at most
-// every SessionTouch seconds and one hook_stats counter, the only writes.
-func (a *App) mailNotice(s *store.Store, w identity.Who, in hookInput, channel string) (any, error) {
+// mailNotice announces new mail once per arrival. The common case on the
+// post-tool path is a check inside the last minute: one agent row read and
+// no request. Otherwise it asks the hub with a one-second deadline, and an
+// error or a timeout is silence.
+func (a *App) mailNotice(s *store.Store, w identity.Who, in hookInput, channel string, minGap int64) (any, error) {
 	// A subagent's context is not the one to tell, and announcing there
 	// would use up the arrival.
 	if in.AgentID != "" {
 		return nil, nil
 	}
 	now := a.now()
-	agent, maxID, err := s.PendingNotice(w.Name, func(ag *store.Agent) int64 { return ag.NotifiedID })
-	if err != nil || agent == nil {
+	ag, err := s.Agent(w.Name)
+	if err != nil || ag == nil {
 		return nil, err
 	}
 	if in.SessionID != "" && s.SessionSeen(w.Name, in.SessionID) < now-store.SessionTouch {
 		a.debug(s.TouchSession(w.Name, in.SessionID, now)) // keeps a long session from looking crashed
 	}
-	if maxID == 0 {
+	if minGap > 0 && ag.CheckedAt > now-minGap {
 		return nil, nil
 	}
-	n, err := s.ClaimNotice(w.Name, maxID, false, channel, in.SessionID, now)
-	if err != nil || n == nil {
-		return nil, err // nil: another hook announced it first
-	}
-	from, err := a.senderList(s, n.Senders)
+	c, err := a.hubClient()
 	if err != nil {
+		return nil, nil // not configured: session-start already said so
+	}
+	if ok, err := s.ClaimCheck(w.Name, now, minGap); err != nil || !ok {
+		return nil, err // another hook checked within the gap
+	}
+	u, err := a.hubUnread(c, s)
+	if err != nil || u.Unread == 0 || u.NewestID <= 0 {
 		return nil, err
 	}
+	won, err := s.ClaimNotice(w.Name, u.NewestID, false)
+	if err != nil || !won {
+		return nil, err // already announced, or another hook announced it first
+	}
 	msg := fmt.Sprintf("pigeonhole: new mail for %s. %d unread message(s) from %s. Invoke the pigeonhole skill to read and archive them before continuing.",
-		w.Name, n.Unread, from)
-	ev := "post-tool"
-	if channel == "prompt" {
-		ev = "prompt"
-	}
-	return context(ev, msg), nil
-}
-
-// senderList renders "name (working on: status); name". Names are folded to
-// the safe set again here rather than trusted; status was sanitized on write.
-func (a *App) senderList(s *store.Store, senders []string) (string, error) {
-	var parts []string
-	for _, f := range senders {
-		f = identity.Sanitize(f)
-		p := f
-		if ag, err := s.Agent(f); err == nil && ag != nil && ag.Status != "" {
-			p += " (working on: " + clip(store.SanitizeStatus(ag.Status), 60) + ")"
-		}
-		parts = append(parts, p)
-	}
-	if len(parts) == 0 {
-		return "unknown", nil
-	}
-	return strings.Join(parts, "; "), nil
+		w.Name, u.Unread, senders(u.From))
+	return addContext(channel, msg), nil
 }
 
 // hookStop blocks a stop once per arrival while mail is unread. It never
@@ -336,16 +395,25 @@ func (a *App) hookStop(s *store.Store, w identity.Who, in hookInput) (any, error
 	if in.StopHookActive {
 		return nil, nil
 	}
-	agent, maxID, err := s.PendingNotice(w.Name, func(ag *store.Agent) int64 { return ag.StopID })
-	if err != nil || agent == nil || maxID == 0 {
+	if ag, err := s.Agent(w.Name); err != nil || ag == nil {
 		return nil, err
 	}
-	n, err := s.ClaimNotice(w.Name, maxID, true, "stop", in.SessionID, a.now())
-	if err != nil || n == nil {
+	c, err := a.hubClient()
+	if err != nil {
+		return nil, nil
+	}
+	a.debug2(s.ClaimCheck(w.Name, a.now(), 0))
+	u, err := a.hubUnread(c, s)
+	if err != nil || u.Unread == 0 || u.NewestID <= 0 {
+		return nil, err
+	}
+	won, err := s.ClaimNotice(w.Name, u.NewestID, true)
+	if err != nil || !won {
 		return nil, err
 	}
 	return blockOut{Decision: "block", Reason: fmt.Sprintf(
-		"pigeonhole: %d unread message(s) from other agents are waiting. Invoke the pigeonhole skill, read and archive them, and act on anything that changes your work before finishing.", n.Unread)}, nil
+		"pigeonhole: %d unread message(s) from %s are waiting. Invoke the pigeonhole skill, read and archive them, and act on anything that changes your work before finishing.",
+		u.Unread, senders(u.From))}, nil
 }
 
 // hookPreTool warns, never blocks, before an edit of a file that a sibling
@@ -411,7 +479,7 @@ func (a *App) hookPreTool(s *store.Store, w identity.Who, in hookInput) (any, er
 		msg = fmt.Sprintf("pigeonhole: %s is claimed by another worktree of this repo. %s. A claim is advisory, not a lock.", base, strings.Join(claims, "; "))
 	}
 	msg += " If your change could conflict, tell them before you continue: echo what you are changing | $HOME/.pigeonhole/bin/pigeonhole send <name>"
-	return context("pre-tool", msg), nil
+	return addContext("pre-tool", msg), nil
 }
 
 // sanitizePath folds a path to [A-Za-z0-9._/-] before it reaches hook output.

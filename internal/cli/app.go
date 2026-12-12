@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Baukebrenninkmeijer/pigeonhole/internal/hub"
 	"github.com/Baukebrenninkmeijer/pigeonhole/internal/identity"
 	"github.com/Baukebrenninkmeijer/pigeonhole/internal/store"
 )
@@ -33,8 +34,9 @@ type App struct {
 	// sh launcher exports it; a bare binary falls back to its own path.
 	Launcher string
 
-	who   *identity.Who
-	store *store.Store
+	who    *identity.Who
+	store  *store.Store
+	hubCfg *hub.Config
 }
 
 // FromEnv builds an App for a real process.
@@ -146,8 +148,8 @@ func (a *App) dispatch(cmd string, args []string) error {
 		return a.inbox()
 	case "read":
 		return a.read(args)
-	case "send":
-		return a.send(args)
+	case "send", "ask", "post":
+		return a.send(cmd, args)
 	case "reply":
 		return a.reply(args)
 	case "archive":
@@ -156,6 +158,8 @@ func (a *App) dispatch(cmd string, args []string) error {
 		return a.thread(args)
 	case "search":
 		return a.search(args)
+	case "hub":
+		return a.hubCmd(args)
 	case "touch":
 		return a.touchCmd(args)
 	case "touched":
@@ -189,26 +193,34 @@ func (a *App) dispatch(cmd string, args []string) error {
 	return exitCode(1)
 }
 
-const helpText = `pigeonhole: mail and a status board for parallel coding agents
+const helpText = `pigeonhole: hub mail and a local status board for parallel coding agents
 
-identity and board
-  whoami                  this agent's mailbox name
-  join                    create this agent's mailbox
-  board | who             recently active agents and what each is working on
-  peers                   recently active agents, names only
+identity and board (local)
+  whoami                  this worktree's name (lowercased on the hub)
+  join                    put this worktree on the board
+  board | who             recently active worktrees and what each is working on
+  peers                   recently active worktrees, names only
   status [text]           set what you are working on (text or one line on stdin)
 
-mail
+mail (through the hub)
   check                   unread message ids, one per line; nothing means no mail
-  inbox                   unread mail with sender, age and subject
-  read [id...]            print messages (all unread when no id) and mark them read
-  send <to> [-s subject]  body on stdin; prints the new message id
-  reply <id> [-s subject] body on stdin; goes to that message's sender, same thread
-  archive <id>...         file your own messages as acted on
-  thread <id>             the whole conversation a message belongs to
-  search <text>           your own mail, archived included
+  inbox                   unread mail with id, kind, sender, age and first line
+  read [id...]            print messages (all unread when no id); does not archive
+  send <agent> [-s subj]  a note; text on stdin; prints the message id
+  ask <agent> [-s subj]   a task for another agent (hermes, codex, ...)
+  post [room]             a post to a room (default: all)
+  reply <id> [-s subj]    text on stdin; goes to that message's sender, same thread
+  archive <id>...         mark messages read once you have acted on them
+  thread <id>             the conversation a message belongs to (received mail)
+  search <text>           your received mail, read or not
+  hub login <url> [token] save the hub address and token (token on stdin if omitted)
+  hub status              configuration, connectivity and the outbox
+  hub agents              every agent the hub knows, not just worktrees
 
-collisions
+  When the hub is unreachable, send/ask/post/reply queue the message locally
+  and print "queued (hub unreachable)"; the next successful hub call sends it.
+
+collisions (local)
   touch <path>            record that you edited a file (the hook does this)
   touched <path>          who else edited it in the last 4 hours
   claim <path> [hours]    advisory hold on a file or directory (default 4h)
@@ -218,10 +230,10 @@ collisions
   guard check             what that hook runs
 
 housekeeping
-  stats                   usage and effectiveness numbers
+  stats                   hub mail numbers and local collision and hook numbers
   dashboard               the same as a self-contained HTML page; prints its path
-  log <event> [arg]       append to the event log
-  sweep                   retire stale mailboxes, delete old archived mail
+  log <event> [arg]       append to the local event log
+  sweep                   retire stale worktrees, trim old local records
   doctor                  check the install
   hook <event>            Claude Code hook entry point
   version
@@ -263,7 +275,7 @@ func (a *App) dbWith(o store.OpenOptions) (*store.Store, error) {
 		return nil, err
 	}
 	if s.Migrated != nil {
-		fmt.Fprintf(a.Stderr, "pigeonhole: imported the old mail store (%s). The old files under %s are untouched.\n",
+		fmt.Fprintf(a.Stderr, "pigeonhole: imported the old board (%s). Mail now lives in the hub; the old files under %s are untouched.\n",
 			s.Migrated, filepath.Join(s.Dir, "mail"))
 	}
 	a.store = s

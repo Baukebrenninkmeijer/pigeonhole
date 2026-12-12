@@ -2,11 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 
+	"github.com/Baukebrenninkmeijer/pigeonhole/internal/hub"
 	"github.com/Baukebrenninkmeijer/pigeonhole/internal/store"
 )
 
@@ -41,7 +43,7 @@ func (a *App) doctor() error {
 	s, err := store.OpenExisting(a.Home)
 	if err != nil {
 		if fi, e := os.Stat(legacy); e == nil && fi.IsDir() {
-			say("store:", "MISSING at "+filepath.Join(hole, store.DBName)+"; the old mail/ tree is there and any command other than doctor imports it")
+			say("store:", "MISSING at "+filepath.Join(hole, store.DBName)+"; the old mail/ tree is there and any command other than doctor imports its board")
 		} else {
 			say("store:", "MISSING at "+filepath.Join(hole, store.DBName)+"; nothing has joined yet")
 		}
@@ -50,7 +52,7 @@ func (a *App) doctor() error {
 		a.store = s
 		var mode string
 		s.DB.QueryRow("PRAGMA journal_mode").Scan(&mode)
-		say("store:", fmt.Sprintf("%s (journal %s, full-text search)", s.Path, mode))
+		say("store:", fmt.Sprintf("%s (journal %s)", s.Path, mode))
 		if at := s.Meta("migrated_at"); at != "" {
 			say("migrated:", s.Meta("migrated_counts")+" from "+s.Meta("migrated_from")+"; the old files are kept for rollback")
 		}
@@ -62,13 +64,11 @@ func (a *App) doctor() error {
 			if ag, _ := s.Agent(w.Name); ag != nil && !ag.Retired {
 				say("you:", w.Name)
 			} else {
-				say("you:", w.Name+" (no mailbox yet; run 'join')")
+				say("you:", w.Name+" (not on the board yet; run 'join')")
 				bad = true
 			}
-			ms, _ := s.Unread(w.Name)
-			say("unread:", fmt.Sprint(len(ms)))
 		} else {
-			say("you:", w.Name+" (no mailbox yet; run 'join')")
+			say("you:", w.Name+" (not on the board yet; run 'join')")
 		}
 	} else {
 		say("you:", "not in a git repo; identity would be '"+w.Name+"' from the directory name")
@@ -94,9 +94,30 @@ func (a *App) doctor() error {
 			}
 		}
 		say("roster:", fmt.Sprintf("%d peer(s) joined in the last %d day(s)", roster, store.BoardAge/store.Day))
-		say("off roster:", fmt.Sprintf("%d quiet but still addressable", quiet))
+		say("off roster:", fmt.Sprintf("%d quiet", quiet))
 		say("stale:", fmt.Sprintf("%d awaiting retirement", stale))
-		say("retired:", fmt.Sprintf("%d mailbox(es)", retired))
+		say("retired:", fmt.Sprintf("%d worktree(s)", retired))
+	}
+
+	// Mail is only as good as the hub connection.
+	cfg := a.hubConfig()
+	if c, err := hub.New(cfg); err != nil {
+		say("hub:", "NOT CONFIGURED; run: pigeonhole hub login <url> <token>")
+		bad = true
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+		u, err := c.Unread(ctx, a.as())
+		cancel()
+		if err != nil {
+			say("hub:", cfg.URL+" UNREACHABLE: "+err.Error())
+			bad = true
+		} else {
+			say("hub:", fmt.Sprintf("%s ok, %d unread for %s", cfg.URL, u.Unread, a.as()))
+		}
+	}
+	if s != nil {
+		q, _, failed, _ := s.OutboxCounts()
+		say("outbox:", fmt.Sprintf("%d queued, %d refused by the hub (see 'hub status')", q, failed))
 	}
 
 	// The hook is registered by whichever client loaded the plugin, so this

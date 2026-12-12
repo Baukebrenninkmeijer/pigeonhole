@@ -1,9 +1,11 @@
-// Package store is pigeonhole's state: one SQLite database in WAL mode at
-// $HOME/.pigeonhole/pigeonhole.db. Every read-modify-write runs in a
-// transaction that takes the write lock up front (BEGIN IMMEDIATE), which is
-// what makes the shell version's race classes impossible: lost appends while
-// sweep rewrote a file, two hooks both announcing one arrival, a session list
-// rewritten under a concurrent session-end, and same-second message ordering.
+// Package store is pigeonhole's local state: one SQLite database in WAL mode
+// at $HOME/.pigeonhole/pigeonhole.db. Mail is not here (it lives in the hub);
+// this holds what is per machine: the board, sessions, edits, claims, the
+// notice marks, the outbox of sends the hub has not taken yet, and hook
+// health. Every read-modify-write runs in a transaction that takes the write
+// lock up front (BEGIN IMMEDIATE), which is what makes the shell version's
+// race classes impossible: two hooks both announcing one arrival, a session
+// list rewritten under a concurrent session-end, an outbox row sent twice.
 package store
 
 import (
@@ -27,14 +29,13 @@ const (
 	Day          = 86400
 	BoardAge     = 2 * Day  // joined longer ago than this: off the roster, still addressable
 	StaleAge     = 31 * Day // joined longer ago than this: retired (find -mtime +30)
-	ArchiveAge   = 31 * Day // archived longer ago than this: deleted
 	CollideAge   = 4 * 3600 // a sibling's edit this recent is worth a warning
 	TouchedAge   = Day      // edits only matter for CollideAge; a day is plenty of slack
 	EventAge     = 90 * Day // event rows older than this are trimmed
 	SessionStale = 3 * Day  // a session not seen this long is treated as crashed
 	ClaimKeep    = 7 * Day  // expired claims are kept this long, for stats
 	SessionTouch = 10 * 60  // the hot path refreshes a session's seen_at at most this often
-	MaxBody      = 1 << 20  // a message body larger than this is refused
+	OutboxKeep   = 7 * Day  // sent or failed outbox rows are kept this long
 	BusyTimeout  = 5000     // ms to wait for the write lock before failing
 	HookBusy     = 300      // ms a hook waits for the write lock before skipping quietly
 	DBName       = "pigeonhole.db"
@@ -43,12 +44,29 @@ const (
 // schemaVer is the PRAGMA user_version once the schema below exists. A fresh
 // database gets the newest schema in one go (and the legacy import, once);
 // an older one is brought forward one step at a time through upgrades.
-var schemaVer = 1
+var schemaVer = 2
 
 // upgrades[n] migrates a database at user_version n to n+1, inside the
-// transaction that bumps the version. Version 1 is the first schema, so the
-// table starts empty; the first schema change adds upgrades[1].
-var upgrades = map[int]func(*sql.Tx) error{}
+// transaction that bumps the version.
+var upgrades = map[int]func(*sql.Tx) error{
+	// 1 -> 2: mail moved to the hub. The notice marks were local message ids
+	// and mean nothing against hub ids, so they start again from zero; the
+	// outbox, the lease and the post-tool check time are new. The old
+	// messages table is left as it was, unread and unwritten: nothing reads
+	// it, and dropping someone's mail is not a schema step's call.
+	1: func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`ALTER TABLE agents ADD COLUMN checked_at INTEGER NOT NULL DEFAULT 0`,
+			`UPDATE agents SET notified_id = 0, stop_id = 0`,
+			outboxTable, leasesTable,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		return nil
+	},
+}
 
 // OpenOptions tune how long a caller is willing to wait.
 type OpenOptions struct {
@@ -73,7 +91,7 @@ type Store struct {
 	DB   *sql.DB
 	Dir  string // $HOME/.pigeonhole
 	Path string // the database file
-	// Migrated is set when this Open imported a legacy mail/ tree.
+	// Migrated is set when this Open imported a legacy mail/ tree's board.
 	Migrated *MigrationResult
 }
 
@@ -249,19 +267,12 @@ func (s *Store) ensureSchema() error {
 }
 
 // createSchema builds the newest schema in an empty database and imports the
-// shell version's mail/ tree, exactly once: only a database at user_version 0
-// gets here.
+// shell version's board from its mail/ tree, exactly once: only a database
+// at user_version 0 gets here.
 func (s *Store) createSchema(tx *sql.Tx) error {
 	for _, stmt := range schema {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("schema: %w\n%s", err, stmt)
-		}
-	}
-	for _, stmt := range ftsSchema {
-		if _, err := tx.Exec(stmt); err != nil {
-			// modernc.org/sqlite always ships FTS5 (a test checks), so this
-			// is a broken build, not something to paper over.
-			return fmt.Errorf("full-text search schema: %w", err)
 		}
 	}
 	now := time.Now().Unix()
@@ -287,11 +298,12 @@ func (s *Store) Meta(key string) string { return s.meta(key) }
 
 var schema = []string{
 	`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
-	// An agent is a mailbox. joined_at is liveness and only join (and status,
-	// which is a join) moves it: delivering mail must never make an abandoned
-	// workspace look alive. notified_id and stop_id are high-water marks over
-	// message ids; ids only grow, so "an unread id above the mark" is exactly
-	// "an arrival not yet announced".
+	// An agent is a worktree on this machine. joined_at is liveness and only
+	// join (and status, which is a join) moves it. notified_id and stop_id are
+	// high-water marks over the hub's message ids (its newest_id); ids only
+	// grow, so "newest unread above the mark" is exactly "an arrival not yet
+	// announced". checked_at is when a hook last asked the hub, which is what
+	// holds the post-tool hook to one request a minute.
 	`CREATE TABLE IF NOT EXISTS agents (
 		name        TEXT PRIMARY KEY,
 		repo_key    TEXT NOT NULL DEFAULT '',
@@ -301,7 +313,8 @@ var schema = []string{
 		status_at   INTEGER NOT NULL DEFAULT 0,
 		retired_at  INTEGER,
 		notified_id INTEGER NOT NULL DEFAULT 0,
-		stop_id     INTEGER NOT NULL DEFAULT 0
+		stop_id     INTEGER NOT NULL DEFAULT 0,
+		checked_at  INTEGER NOT NULL DEFAULT 0
 	)`,
 	`CREATE TABLE IF NOT EXISTS sessions (
 		agent      TEXT NOT NULL,
@@ -311,28 +324,6 @@ var schema = []string{
 		ended_at   INTEGER,
 		PRIMARY KEY (agent, session_id)
 	)`,
-	`CREATE TABLE IF NOT EXISTS messages (
-		id               INTEGER PRIMARY KEY AUTOINCREMENT,
-		from_agent       TEXT NOT NULL,
-		to_agent         TEXT NOT NULL,
-		thread_id        INTEGER,
-		reply_to         INTEGER,
-		subject          TEXT NOT NULL DEFAULT '',
-		body             TEXT NOT NULL,
-		created_at       INTEGER NOT NULL,
-		noticed_at       INTEGER,
-		noticed_via      TEXT,
-		noticed_session  TEXT,
-		read_at          INTEGER,
-		read_session     TEXT,
-		archived_at      INTEGER,
-		archived_session TEXT,
-		legacy_name      TEXT
-	)`,
-	`CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_agent, archived_at, id)`,
-	`CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id)`,
-	`CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to)`,
-	`CREATE UNIQUE INDEX IF NOT EXISTS messages_legacy ON messages (to_agent, legacy_name) WHERE legacy_name IS NOT NULL`,
 	`CREATE TABLE IF NOT EXISTS touched (
 		agent    TEXT NOT NULL,
 		repo_key TEXT NOT NULL,
@@ -380,17 +371,37 @@ var schema = []string{
 		n      INTEGER NOT NULL,
 		PRIMARY KEY (day, hook, bucket)
 	) WITHOUT ROWID`,
+	outboxTable,
+	leasesTable,
 }
 
-var ftsSchema = []string{
-	`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(subject, body, content='messages', content_rowid='id')`,
-	`CREATE TRIGGER IF NOT EXISTS messages_fts_ins AFTER INSERT ON messages BEGIN
-		INSERT INTO messages_fts(rowid, subject, body) VALUES (new.id, new.subject, new.body);
-	END`,
-	`CREATE TRIGGER IF NOT EXISTS messages_fts_del AFTER DELETE ON messages BEGIN
-		INSERT INTO messages_fts(messages_fts, rowid, subject, body) VALUES ('delete', old.id, old.subject, old.body);
-	END`,
-}
+// outboxTable holds sends the hub did not take because it was unreachable.
+// client_id goes to the hub with the message so a resend after a timeout is
+// recognisable. A row is queued while sent_id and failed_at are both NULL.
+const outboxTable = `CREATE TABLE IF NOT EXISTS outbox (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	sender     TEXT NOT NULL,
+	kind       TEXT NOT NULL,
+	recipient  TEXT NOT NULL DEFAULT '',
+	room       TEXT NOT NULL DEFAULT '',
+	parent_id  INTEGER NOT NULL DEFAULT 0,
+	text       TEXT NOT NULL,
+	client_id  TEXT NOT NULL UNIQUE,
+	created_at INTEGER NOT NULL,
+	attempts   INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	sent_id    INTEGER,
+	sent_at    INTEGER,
+	failed_at  INTEGER
+)`
+
+// leasesTable is a named, expiring lock across processes. The outbox flush
+// takes one so that exactly one process sends, in order.
+const leasesTable = `CREATE TABLE IF NOT EXISTS leases (
+	name       TEXT PRIMARY KEY,
+	owner      TEXT NOT NULL,
+	expires_at INTEGER NOT NULL
+)`
 
 // SanitizeStatus flattens agent-authored text to one line of safe characters,
 // byte for byte as the shell version did: first line, quotes and backslashes
@@ -432,34 +443,6 @@ func SanitizeSession(s string) string {
 		}
 	}
 	return string(b)
-}
-
-// SanitizeSubject flattens a subject to one printable line of at most 200 bytes.
-func SanitizeSubject(s string) string {
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
-		s = s[:i]
-	}
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, s)
-	s = strings.TrimSpace(s)
-	for len(s) > 200 {
-		_, size := lastRune(s)
-		s = s[:len(s)-size]
-	}
-	return s
-}
-
-func lastRune(s string) (rune, int) {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i]&0xC0 != 0x80 {
-			return rune(s[i]), len(s) - i
-		}
-	}
-	return 0, 1
 }
 
 func nullInt(v sql.NullInt64) int64 {
