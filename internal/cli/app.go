@@ -49,16 +49,35 @@ func FromEnv() *App {
 		launcher = launcherFor(os.Executable())
 	}
 	return &App{
-		Home: home, Cwd: cwd, PWD: os.Getenv("PWD"),
+		Home: home, Cwd: cwd, PWD: logicalPWD(os.Getenv("PWD"), cwd),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Now: time.Now, Getenv: os.Getenv, Launcher: launcher,
 	}
 }
 
-// launcherFor finds the sh launcher next to a binary that was run directly,
-// as hooks.json does for speed: bin/.build/pigeonhole and
-// bin/pigeonhole-<os>-<arch> both belong to bin/pigeonhole. The stable
-// symlink must point at the launcher, whose name never changes.
+// logicalPWD returns $PWD only when it names the very directory the process
+// is in. A stale or inherited $PWD (a parent's, or one left over after a
+// chdir) would otherwise name the mailbox outside git after the wrong place.
+func logicalPWD(pwd, cwd string) string {
+	if pwd == "" {
+		return ""
+	}
+	a, err := os.Stat(pwd)
+	if err != nil {
+		return ""
+	}
+	b, err := os.Stat(cwd)
+	if err != nil || !os.SameFile(a, b) {
+		return ""
+	}
+	return pwd
+}
+
+// launcherFor finds the sh launcher next to a binary that was run directly:
+// bin/.build/pigeonhole-<version> belongs to bin/pigeonhole. The stable
+// symlink must point at the launcher, whose name never changes. An installed
+// binary (~/.local/bin/pigeonhole) has no launcher next to it; the launcher
+// that started it passes PIGEONHOLE_LAUNCHER instead.
 func launcherFor(exe string, err error) string {
 	if err != nil {
 		return ""
@@ -67,14 +86,8 @@ func launcherFor(exe string, err error) string {
 		exe = r
 	}
 	dir := filepath.Dir(exe)
-	var cand string
-	switch {
-	case filepath.Base(dir) == ".build":
-		cand = filepath.Join(filepath.Dir(dir), "pigeonhole")
-	case strings.HasPrefix(filepath.Base(exe), "pigeonhole-"):
-		cand = filepath.Join(dir, "pigeonhole")
-	}
-	if cand != "" {
+	if filepath.Base(dir) == ".build" {
+		cand := filepath.Join(filepath.Dir(dir), "pigeonhole")
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
 			return cand
 		}
@@ -237,11 +250,15 @@ func (a *App) session() string {
 	return store.SanitizeSession(a.Getenv("CLAUDE_CODE_SESSION_ID"))
 }
 
-func (a *App) db() (*store.Store, error) {
+func (a *App) db() (*store.Store, error) { return a.dbWith(store.CLIOptions) }
+
+// dbWith opens (creating if needed) the store with the given waiting limits;
+// hooks pass the short ones.
+func (a *App) dbWith(o store.OpenOptions) (*store.Store, error) {
 	if a.store != nil {
 		return a.store, nil
 	}
-	s, err := store.Open(a.Home)
+	s, err := store.OpenWith(a.Home, o)
 	if err != nil {
 		return nil, err
 	}
