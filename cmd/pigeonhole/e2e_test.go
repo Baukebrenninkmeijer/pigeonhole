@@ -514,6 +514,14 @@ func TestHubNotConfigured(t *testing.T) {
 	if r := f.runEnv(a, "", none, "board"); r.code != 0 {
 		t.Errorf("the board works without a hub: %+v", r)
 	}
+	// A token alone is not enough: there is no default hub URL.
+	r = f.runEnv(a, "{}", []string{"PIGEONHOLE_HUB_URL="}, "hook", "session-start")
+	if !strings.Contains(r.out, "hub not configured") {
+		t.Errorf("a token without a URL must count as not configured: %+v", r)
+	}
+	if r := f.runEnv(a, "", []string{"PIGEONHOLE_HUB_URL="}, "hub", "status"); r.code == 0 || !strings.Contains(r.out, "url:      MISSING") {
+		t.Errorf("hub status without a URL: %+v", r)
+	}
 }
 
 func TestHubLoginAndStatus(t *testing.T) {

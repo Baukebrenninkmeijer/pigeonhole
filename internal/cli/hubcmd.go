@@ -58,9 +58,13 @@ func (a *App) hubLogin(args []string) error {
 func (a *App) hubStatus() error {
 	cfg := a.hubConfig()
 	say := func(k, v string) { fmt.Fprintf(a.Stdout, "%-9s %s\n", k, v) }
-	say("url:", cfg.URL)
+	if cfg.URL == "" {
+		say("url:", "MISSING; run: pigeonhole hub login <url> <token>")
+	} else {
+		say("url:", cfg.URL)
+	}
 	switch {
-	case !cfg.Configured():
+	case cfg.Token == "":
 		say("token:", "MISSING; run: pigeonhole hub login <url> <token>")
 	case cfg.Source == "env":
 		say("token:", "set (from PIGEONHOLE_HUB_TOKEN)")
