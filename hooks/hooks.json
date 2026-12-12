@@ -6,40 +6,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh\"",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook session-start 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook session-start",
             "timeout": 10,
             "statusMessage": "Checking pigeonhole..."
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "TodoWrite",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/todo-status.sh\"",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/edit-track.sh\" record",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mail-notice.sh\" PostToolUse",
-            "timeout": 5
           }
         ]
       }
@@ -49,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mail-notice.sh\" UserPromptSubmit",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook prompt 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook prompt",
             "timeout": 5
           }
         ]
@@ -61,7 +30,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/edit-track.sh\" warn",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook pre-tool 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook post-tool 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook post-tool",
             "timeout": 5
           }
         ]
@@ -72,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/stop-mail.sh\"",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook stop 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook stop",
             "timeout": 5
           }
         ]
@@ -83,7 +63,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/session-end.sh\"",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook session-end 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook session-end",
             "timeout": 5
           }
         ]
