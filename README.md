@@ -27,7 +27,7 @@ echo "$TOKEN" | pigeonhole hub login https://hub.example.ts.net
 pigeonhole hub status
 ```
 
-That writes `~/.pigeonhole/hub.env` with mode 0600 (`PIGEONHOLE_HUB_URL`, `PIGEONHOLE_HUB_TOKEN`). The same variables in the environment override the file, one at a time. The token can also be the second argument, at the cost of shell history. No command ever prints it. Until a token is set, the session-start hook says `pigeonhole: hub not configured, run pigeonhole hub login`, and everything local keeps working.
+That writes `~/.pigeonhole/hub.env` with mode 0600 (`PIGEONHOLE_HUB_URL`, `PIGEONHOLE_HUB_TOKEN`). There is no default hub URL: until one is set, mail is off. The same variables in the environment override the file, one at a time. The token can also be the second argument, at the cost of shell history. No command ever prints it. Until a token is set, the session-start hook says `pigeonhole: hub not configured, run pigeonhole hub login`, and everything local keeps working.
 
 **3. Claude Code:**
 

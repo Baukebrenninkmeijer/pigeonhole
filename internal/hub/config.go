@@ -14,9 +14,6 @@ import (
 	"strings"
 )
 
-// DefaultURL is the hub on the tailnet.
-const DefaultURL = "https://brain.boreal-triceratops.ts.net"
-
 // FileName is the config file under ~/.pigeonhole.
 const FileName = "hub.env"
 
@@ -29,8 +26,9 @@ type Config struct {
 	Source string
 }
 
-// Configured reports whether there is a token to send.
-func (c Config) Configured() bool { return c.Token != "" }
+// Configured reports whether there is a hub to call and a token to send.
+// There is no default URL: it always comes from hub login or the env.
+func (c Config) Configured() bool { return c.URL != "" && c.Token != "" }
 
 // Path is $HOME/.pigeonhole/hub.env.
 func Path(home string) string { return filepath.Join(home, ".pigeonhole", FileName) }
@@ -38,7 +36,7 @@ func Path(home string) string { return filepath.Join(home, ".pigeonhole", FileNa
 // Load reads hub.env and lets PIGEONHOLE_HUB_URL and PIGEONHOLE_HUB_TOKEN
 // override it, each on its own. A missing file is not an error.
 func Load(home string, getenv func(string) string) Config {
-	c := Config{URL: DefaultURL}
+	var c Config
 	p := Path(home)
 	if f, err := os.Open(p); err == nil {
 		sc := bufio.NewScanner(f)

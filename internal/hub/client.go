@@ -17,7 +17,7 @@ import (
 // MaxText is the hub's limit on a message's text.
 const MaxText = 20 * 1024
 
-// ErrNotConfigured means there is no token: run `pigeonhole hub login`.
+// ErrNotConfigured means there is no hub URL or no token: run `pigeonhole hub login`.
 var ErrNotConfigured = errors.New("hub not configured; run: pigeonhole hub login <url> <token>")
 
 // Unreachable wraps a failure that says nothing about the request itself:
@@ -56,7 +56,7 @@ type Client struct {
 	http *http.Client
 }
 
-// New returns a client, or ErrNotConfigured without a token.
+// New returns a client, or ErrNotConfigured without a URL and a token.
 func New(cfg Config) (*Client, error) {
 	if !cfg.Configured() {
 		return nil, ErrNotConfigured
