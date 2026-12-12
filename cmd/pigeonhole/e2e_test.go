@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Baukebrenninkmeijer/pigeonhole/internal/cli"
 	_ "modernc.org/sqlite"
 )
 
@@ -604,10 +605,14 @@ func TestSessionsEndAndHooksJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	plugin := filepath.Join(f.root, "plugin")
-	os.MkdirAll(filepath.Join(plugin, "bin", ".build"), 0o755)
+	os.MkdirAll(filepath.Join(plugin, "bin"), 0o755)
 	launcher, _ := os.ReadFile(filepath.Join(src, "bin", "pigeonhole"))
 	os.WriteFile(filepath.Join(plugin, "bin", "pigeonhole"), launcher, 0o755)
+	manifest, _ := os.ReadFile(filepath.Join(src, "plugin.json"))
+	os.WriteFile(filepath.Join(plugin, "plugin.json"), manifest, 0o644)
 	bin, _ := os.ReadFile(binary)
+	// A bare PATH: neither a Go toolchain nor a pigeonhole of the developer's own.
+	env := append(append([]string{}, f.env...), "PATH=/usr/bin:/bin", "CLAUDE_PLUGIN_ROOT="+plugin)
 	runAll := func(label string) {
 		n := 0
 		for ev, entries := range hj.Hooks {
@@ -616,7 +621,7 @@ func TestSessionsEndAndHooksJSON(t *testing.T) {
 					n++
 					cmd := exec.Command("sh", "-c", h.Command)
 					cmd.Dir = a
-					cmd.Env = append(append([]string{}, f.env...), "CLAUDE_PLUGIN_ROOT="+plugin)
+					cmd.Env = env
 					cmd.Stdin = strings.NewReader(`{"session_id":"hj"}`)
 					if out, err := cmd.CombinedOutput(); err != nil {
 						t.Errorf("%s: hooks.json %s command failed: %v\n%s", label, ev, err, out)
@@ -628,29 +633,37 @@ func TestSessionsEndAndHooksJSON(t *testing.T) {
 			t.Errorf("%s: %d hook commands, want 6", label, n)
 		}
 	}
-	os.WriteFile(filepath.Join(plugin, "bin", ".build", "pigeonhole"), bin, 0o755)
-	runAll("fast path")
-	os.Remove(filepath.Join(plugin, "bin", ".build", "pigeonhole"))
-	os.WriteFile(filepath.Join(plugin, "bin", fmt.Sprintf("pigeonhole-%s-%s", runtime.GOOS, runtime.GOARCH)), bin, 0o755)
-	runAll("prebuilt via launcher")
-	if fi, err := os.Lstat(filepath.Join(plugin, "bin", ".build", "pigeonhole")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Error("launcher should link the prebuilt binary into bin/.build for the fast path")
+	installed := filepath.Join(f.home, ".local", "bin", "pigeonhole")
+	os.MkdirAll(filepath.Dir(installed), 0o755)
+	os.WriteFile(installed, bin, 0o755)
+	runAll("installed binary via launcher")
+	built := filepath.Join(plugin, "bin", ".build", "pigeonhole-"+cli.Version)
+	if fi, err := os.Lstat(built); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("launcher should remember the installed binary in bin/.build for the fast path")
 	}
+	runAll("remembered binary")
 	// The stable link points at the launcher, not at the binary.
 	target, _ := os.Readlink(filepath.Join(f.home, ".pigeonhole", "bin", "pigeonhole"))
 	is(t, "symlink targets the launcher", target, filepath.Join(plugin, "bin", "pigeonhole"))
 
-	// No binary and no way to build one: hooks still exit 0, the CLI fails clearly.
+	// No binary and no way to build one: hooks still exit 0 and say nothing
+	// (session-start says it is inactive), the CLI fails clearly.
+	os.Remove(installed)
 	os.RemoveAll(filepath.Join(plugin, "bin", ".build"))
-	os.Remove(filepath.Join(plugin, "bin", fmt.Sprintf("pigeonhole-%s-%s", runtime.GOOS, runtime.GOARCH)))
 	cmd := exec.Command("sh", filepath.Join(plugin, "bin", "pigeonhole"), "hook", "prompt")
-	cmd.Dir, cmd.Env, cmd.Stdin = a, f.env, strings.NewReader("{}")
+	cmd.Dir, cmd.Env, cmd.Stdin = a, env, strings.NewReader("{}")
 	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "no binary for this machine") {
-		t.Errorf("hook without a binary: %v %s", err, out)
+	if err != nil || len(out) != 0 {
+		t.Errorf("hook without a binary: %v %q", err, out)
+	}
+	cmd = exec.Command("sh", filepath.Join(plugin, "bin", "pigeonhole"), "hook", "session-start")
+	cmd.Dir, cmd.Env, cmd.Stdin = a, env, strings.NewReader("{}")
+	out, err = cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "pigeonhole inactive") || !strings.Contains(string(out), "install.sh") {
+		t.Errorf("session-start without a binary: %v %q", err, out)
 	}
 	cmd = exec.Command("sh", filepath.Join(plugin, "bin", "pigeonhole"), "check")
-	cmd.Dir, cmd.Env = a, f.env
+	cmd.Dir, cmd.Env = a, env
 	if err := cmd.Run(); err == nil {
 		t.Error("CLI without a binary must fail")
 	}

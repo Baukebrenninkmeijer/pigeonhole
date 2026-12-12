@@ -1,23 +1,46 @@
 #!/bin/sh
-# pigeonhole launcher. The real program is a Go binary; this finds or builds
-# one for this machine and execs it with the same arguments.
+# pigeonhole launcher. The real program is a Go binary; this finds the one that
+# belongs to this plugin version and execs it with the same arguments.
+# hooks/hooks.json calls this script for every hook. In order:
 #
-#   1. bin/pigeonhole-<os>-<arch>   a prebuilt release binary, if present
-#   2. bin/.build/pigeonhole        built on this machine by step 3 earlier
-#   3. go build                     when a Go toolchain is available
-#   4. otherwise a clear error; as a hook, exit 0 so the session continues
+#   1. An installed binary, but only one whose `version` is the plugin.json
+#      version: $HOME/.local/bin/pigeonhole (where install.sh puts it), else
+#      the first `pigeonhole` on PATH. A binary of another version is never
+#      run: a plugin update that outruns the installed binary must not run
+#      stale code against a database it may not understand.
+#   2. go build into bin/.build/pigeonhole-<version>, when Go is installed.
+#   3. Nothing. As a hook it exits 0, and session-start says on screen that
+#      pigeonhole is inactive and how to install it (install.sh).
 #
-# hooks/hooks.json runs bin/.build/pigeonhole directly and falls back to
-# this script only when it is missing: a second shell per hook costs more
-# than everything the binary does on the hot path.
+# The launcher never downloads anything. It is a hook; it must not block and it
+# must not fetch code.
 #
-# It runs before every hook, so the common path forks nothing: the script
-# path is resolved with parameter expansion, and uname only runs when a
-# prebuilt binary exists to choose between.
+# The hot path is the post-tool hook, which runs this script after every tool
+# call, so a binary found earlier is remembered and the next call forks
+# nothing. bin/.build/pigeonhole-<version> is either the go-built binary or a
+# link to the installed one, and bin/.build/verified-<version> is a stamp file
+# touched when that was checked. The link is trusted only while the binary is
+# not newer than the stamp (test -nt, a builtin), so reinstalling or replacing
+# the binary makes the next call check it again. The version is read from
+# plugin.json with the read builtin; parameter expansion finds this script.
+#
+# As a hook it never blocks: with no binary it starts the build in the
+# background and exits 0. `guard check` (the pre-commit hook) never builds:
+# no binary means exit 0 and the commit goes through.
+#
+# A failed build is not retried for an hour, or until go.mod or a .go file is
+# newer than bin/.build/failed.
 #
 # ~/.pigeonhole/bin/pigeonhole is a symlink to this file. PIGEONHOLE_LAUNCHER
 # tells the binary where this file really is, so the session-start hook can
 # keep that symlink pointed here and not at a binary that changes name.
+#
+# POSIX sh: no bashisms, no arrays, no [[. (test -nt is not POSIX but dash,
+# bash and busybox all have it.)
+
+# Probing a candidate runs `<candidate> version`. If the candidate is this
+# launcher (a symlink someone made), that would recurse; answer nothing.
+[ -n "${PIGEONHOLE_PROBE:-}" ] && exit 3
 
 self=$0
 case $self in /*) ;; *) self=$PWD/$self ;; esac
@@ -30,29 +53,52 @@ root=${dir%/*}
 PIGEONHOLE_LAUNCHER=$self
 export PIGEONHOLE_LAUNCHER
 
-prebuilt=
-for f in "$dir"/pigeonhole-*-*; do
-  [ -f "$f" ] && prebuilt=1
-  break
-done
-if [ -n "$prebuilt" ]; then
-  case $(uname -sm 2>/dev/null) in
-    "Darwin arm64")                  p=darwin-arm64 ;;
-    "Darwin x86_64")                 p=darwin-amd64 ;;
-    "Linux x86_64")                  p=linux-amd64 ;;
-    "Linux aarch64"|"Linux arm64")   p=linux-arm64 ;;
-    *)                               p= ;;
-  esac
-  if [ -n "$p" ] && [ -x "$dir/pigeonhole-$p" ]; then
-    # hooks.json tries bin/.build/pigeonhole before this launcher, which
-    # saves a shell per hook; point it at the prebuilt binary once.
-    [ -e "$dir/.build/pigeonhole" ] || { mkdir -p "$dir/.build" && ln -s "../pigeonhole-$p" "$dir/.build/pigeonhole"; } 2>/dev/null
-    exec "$dir/pigeonhole-$p" "$@"
-  fi
+version=
+if [ -r "$root/plugin.json" ]; then
+  while IFS= read -r line; do
+    case $line in
+      *'"version"'*) v=${line#*'"version"'}; v=${v#*\"}; version=${v%%\"*}; break ;;
+    esac
+  done <"$root/plugin.json"
+fi
+[ -n "$version" ] || version=unknown
+
+built="$dir/.build/pigeonhole-$version"
+stamp="$dir/.build/verified-$version"
+if [ -x "$built" ] && [ -f "$stamp" ] && [ ! "$built" -nt "$stamp" ]; then
+  exec "$built" "$@"
 fi
 
-built="$dir/.build/pigeonhole"
-[ -x "$built" ] && exec "$built" "$@"
+# ---- slow path: nothing remembered for this version ------------------------
+
+hook=
+guard=
+[ "${1:-}" = hook ] && hook=1
+[ "${1:-}" = guard ] && [ "${2:-}" = check ] && guard=1
+
+installer=https://raw.githubusercontent.com/Baukebrenninkmeijer/pigeonhole/main/install.sh
+rejected="$dir/.build/rejected-$version"
+
+# An installed binary of the right version. A candidate already found wrong is
+# remembered until it changes, so a hook does not exec it again every time.
+for cand in "$HOME/.local/bin/pigeonhole" "$(command -v pigeonhole 2>/dev/null)"; do
+  [ -n "$cand" ] && [ -x "$cand" ] && [ "$cand" != "$self" ] || continue
+  if [ -f "$rejected" ] && [ ! "$cand" -nt "$rejected" ]; then
+    continue
+  fi
+  out=$(PIGEONHOLE_PROBE=1 "$cand" version 2>/dev/null </dev/null)
+  if [ "$out" = "pigeonhole $version" ]; then
+    # Remember it (best effort: a read-only plugin directory just pays for
+    # this check each time).
+    { mkdir -p "$dir/.build" && ln -sf "$cand" "$built" && : >"$stamp"; } 2>/dev/null
+    exec "$cand" "$@"
+  fi
+  { mkdir -p "$dir/.build" && : >"$rejected"; } 2>/dev/null
+done
+
+if [ -n "$guard" ]; then
+  exit 0 # the commit goes through; never build from a git hook
+fi
 
 # Hooks run with whatever PATH the client has, which may not include a
 # Homebrew or /usr/local Go.
@@ -62,58 +108,84 @@ for g in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go "$HOME/go/b
   [ -x "$g" ] && gobin=$g
 done
 
-hook=
-[ "${1:-}" = hook ] && hook=1
+log="$dir/.build/build.log"
+failed="$dir/.build/failed"
 
-if [ -n "$gobin" ] && [ -f "$root/go.mod" ]; then
+# backed_off: bin/.build/failed holds the epoch seconds of the last failed
+# build. True while that is under an hour old and no go.mod or .go file has
+# changed since: editing the source lifts the backoff early.
+backed_off() {
+  [ -f "$failed" ] || return 1
+  ts=
+  read -r ts <"$failed" 2>/dev/null
+  case $ts in ''|*[!0-9]*) return 1 ;; esac
+  d=$(( $(date +%s) - ts ))
+  [ "$d" -ge 0 ] && [ "$d" -lt 3600 ] || return 1
+  if [ -n "$(find "$root" \( -name .git -o -name .build \) -prune -o \( -name '*.go' -o -name go.mod \) -newer "$failed" -print 2>/dev/null | head -n 1)" ]; then
+    return 1
+  fi
+  return 0
+}
+
+can_build() {
+  [ -n "$gobin" ] && [ -f "$root/go.mod" ] && ! backed_off
+}
+
+build() {
   mkdir -p "$dir/.build" 2>/dev/null
-  log="$dir/.build/build.log"
-  build() {
-    tmp="$built.tmp.$$"
-    ( cd "$root" && CGO_ENABLED=0 "$gobin" build -trimpath -ldflags='-s -w' -o "$tmp" ./cmd/pigeonhole ) >"$log" 2>&1 &&
-      mv -f "$tmp" "$built"
-    st=$?
-    rm -f "$tmp"
-    return $st
-  }
-  if [ -n "$hook" ]; then
-    # The first build compiles SQLite and can take a minute, longer than any
-    # hook timeout. Start it in the background, detached from the hook's
-    # pipes, and let this hook pass. A lock directory keeps concurrent hooks
-    # from starting a build each; one older than ten minutes is abandoned.
-    cat >/dev/null
+  tmp="$built.tmp.$$"
+  ( cd "$root" && CGO_ENABLED=0 "$gobin" build -trimpath -ldflags='-s -w' -o "$tmp" ./cmd/pigeonhole ) >"$log" 2>&1 &&
+    mv -f "$tmp" "$built"
+  st=$?
+  rm -f "$tmp"
+  if [ "$st" -eq 0 ]; then
+    rm -f "$failed"
+    : >"$stamp"
+  else
+    date +%s >"$failed" 2>/dev/null
+  fi
+  return $st
+}
+
+if [ -n "$hook" ]; then
+  cat >/dev/null # a hook that leaves stdin unread can leave the client blocked
+  if can_build; then
+    # One build at a time. The lock directory is abandoned after ten minutes,
+    # so a killed build cannot block every later hook. The first build compiles
+    # SQLite and can take a minute, longer than any hook timeout, so it runs
+    # detached from the hook's pipes and this hook passes.
+    mkdir -p "$dir/.build" 2>/dev/null
     lock="$dir/.build/lock"
     if [ -d "$lock" ] && [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
       rmdir "$lock" 2>/dev/null
     fi
     if mkdir "$lock" 2>/dev/null; then
       ( build; rmdir "$lock" ) </dev/null >/dev/null 2>&1 &
-      echo "pigeonhole: building the binary in the background (first run); see $log" >&2
     fi
-    exit 0
+  elif [ "${2:-}" = session-start ]; then
+    why="no binary for plugin version $version, and no Go to build one"
+    [ -n "$gobin" ] && [ -f "$root/go.mod" ] && why="no binary for plugin version $version, and the last build failed (see bin/.build/build.log in the plugin directory)"
+    printf '{"systemMessage":"pigeonhole inactive: %s. Run: curl -fsSL %s | PIGEONHOLE_VERSION=%s sh   then start a new session."}\n' "$why" "$installer" "$version"
   fi
-  echo "pigeonhole: building the binary once with $gobin (the first build downloads modules and takes a minute)..." >&2
+  exit 0
+fi
+
+if can_build; then
+  echo "pigeonhole: no binary for version $version; building one with $gobin (the first build compiles SQLite and takes a minute)..." >&2
   if build; then
     exec "$built" "$@"
   fi
   echo "pigeonhole: build failed; see $log" >&2
   exit 1
 fi
-
-case $(uname -sm 2>/dev/null) in
-  "Darwin arm64") p=darwin-arm64 ;; "Darwin x86_64") p=darwin-amd64 ;;
-  "Linux x86_64") p=linux-amd64 ;; "Linux aarch64"|"Linux arm64") p=linux-arm64 ;;
-  *) p="<os>-<arch>" ;;
-esac
+if [ -n "$gobin" ] && [ -f "$root/go.mod" ]; then
+  echo "pigeonhole: the last build failed less than an hour ago; see $log. Edit a .go file or remove $failed to retry now." >&2
+  exit 1
+fi
 cat >&2 <<EOF
-pigeonhole: no binary for this machine, and no Go toolchain to build one.
-  Either download pigeonhole-$p from
-    https://github.com/Baukebrenninkmeijer/pigeonhole/releases
-  into $dir/ and make it executable,
+pigeonhole: no binary for plugin version $version, and no Go toolchain to build one.
+  Install the binary:
+    curl -fsSL $installer | PIGEONHOLE_VERSION=$version sh
   or install Go 1.26 or newer and run this command again.
 EOF
-if [ -n "$hook" ]; then
-  cat >/dev/null
-  exit 0
-fi
 exit 1
