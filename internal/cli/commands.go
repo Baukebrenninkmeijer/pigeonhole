@@ -478,7 +478,9 @@ func (a *App) claimPath(arg string) (string, error) {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(a.Cwd, p)
 	}
-	if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+	// A trailing slash is a directory claim even when the directory does not
+	// exist yet: claiming newdir/ before creating it is the common case.
+	if fi, err := os.Stat(p); (err == nil && fi.IsDir()) || strings.HasSuffix(arg, "/") {
 		rel += "/"
 	}
 	return rel, nil

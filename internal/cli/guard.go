@@ -14,15 +14,24 @@ import (
 
 const guardMarker = "# pigeonhole guard"
 
-// guardScript is the pre-commit hook. It fails open: if pigeonhole is not
-// installed, the commit goes through.
+// GuardClaimedExit is the exit status of `guard check` when a staged file is
+// claimed. It is a code of its own so that the generated hook can tell "a
+// peer holds this file" from every way pigeonhole itself can go wrong.
+const GuardClaimedExit = 3
+
+// guardScript is the pre-commit hook. It fails open: it refuses a commit only
+// when `guard check` says, with its dedicated exit code, that a file is
+// claimed. A missing binary, a crash, a failed build and any other status all
+// let the commit through. The launcher never builds for `guard check`.
 const guardScript = `#!/bin/sh
 ` + guardMarker + ` (installed by 'pigeonhole guard install'; remove with 'pigeonhole guard uninstall')
 # Refuses a commit that touches a file another worktree has claimed.
 # Override for one commit with: git commit --no-verify
 PG="$HOME/.pigeonhole/bin/pigeonhole"
 [ -x "$PG" ] || exit 0
-exec "$PG" guard check
+"$PG" guard check
+[ $? -eq 3 ] && exit 1
+exit 0
 `
 
 func (a *App) guard(args []string) error {
@@ -75,7 +84,7 @@ func (a *App) guardInstall() error {
 		return err
 	}
 	if b, err := os.ReadFile(path); err == nil && !bytes.Contains(b, []byte(guardMarker)) {
-		return fmt.Errorf("%s already exists and is not pigeonhole's; add this line to it instead:\n  \"$HOME/.pigeonhole/bin/pigeonhole\" guard check || exit 1", path)
+		return fmt.Errorf("%s already exists and is not pigeonhole's; add these lines to it instead:\n  \"$HOME/.pigeonhole/bin/pigeonhole\" guard check\n  [ $? -eq 3 ] && exit 1", path)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -113,11 +122,19 @@ func (a *App) guardUninstall() error {
 	return nil
 }
 
-// guardCheck is the pre-commit hook body. It refuses (exit 1) only when a
-// staged file is covered by a live claim held by another agent in this repo.
-// Every other failure lets the commit through: a pigeonhole bug must never
-// stop someone committing.
-func (a *App) guardCheck() error {
+// guardCheck is the pre-commit hook body. It refuses (GuardClaimedExit) only
+// when a staged file is covered by a live claim held by another agent in this
+// repo. Every other failure, a panic included, lets the commit through: a
+// pigeonhole bug must never stop someone committing.
+func (a *App) guardCheck() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if a.Getenv("PIGEONHOLE_DEBUG") != "" {
+				fmt.Fprintf(a.Stderr, "pigeonhole guard panic: %v\n", r)
+			}
+			err = nil
+		}
+	}()
 	w := a.me()
 	if !w.InGit {
 		return nil
@@ -175,5 +192,5 @@ func (a *App) guardCheck() error {
 	}
 	fmt.Fprintf(a.Stderr, "Talk to them first: echo 'what you are committing' | \"$HOME/.pigeonhole/bin/pigeonhole\" send %s\n", hits[0].agent)
 	fmt.Fprintln(a.Stderr, "To commit anyway: git commit --no-verify")
-	return exitCode(1)
+	return exitCode(GuardClaimedExit)
 }
