@@ -1,9 +1,11 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 )
 
 // Touch records that an agent edited a file. Paths are relative to the
@@ -212,8 +214,13 @@ func flatten(s string) string {
 // histogram. The last bucket is open-ended.
 var HookBuckets = []int64{1, 2, 5, 10, 20, 50, 100, 250, 500, 1000}
 
-// RecordHook counts one hook invocation in the duration histogram.
+// RecordHook counts one hook invocation in the duration histogram. It is
+// best effort and bounded by HookBusy: the number is only worth having if
+// taking it can never be what makes a hook slow, so a locked database means
+// this sample is dropped.
 func (s *Store) RecordHook(hook string, ms float64, now int64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), HookBusy*time.Millisecond)
+	defer cancel()
 	b := len(HookBuckets)
 	for i, ub := range HookBuckets {
 		if ms <= float64(ub) {
@@ -221,7 +228,7 @@ func (s *Store) RecordHook(hook string, ms float64, now int64) error {
 			break
 		}
 	}
-	_, err := s.DB.Exec(`INSERT INTO hook_stats (day, hook, bucket, n) VALUES (?, ?, ?, 1)
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO hook_stats (day, hook, bucket, n) VALUES (?, ?, ?, 1)
 		ON CONFLICT(day, hook, bucket) DO UPDATE SET n = n + 1`, now/Day, hook, b)
 	return err
 }
@@ -233,7 +240,20 @@ func (s *Store) RecordHook(hook string, ms float64, now int64) error {
 //     caller's own never), keeping their unread mail
 //   - archived mail is deleted ArchiveAge after archiving; unread mail never is
 //   - edits, warnings, events, ended sessions and expired claims age out
+//
+// Before retention it picks up mail that an older, still-running session of
+// the shell version wrote into mail/ since the first import (see
+// importLegacyLate). That import is its own transaction and its failure does
+// not stop the retention; both errors are reported.
 func (s *Store) Sweep(me string, now int64) error {
+	lateErr := s.Tx(func(tx *sql.Tx) error {
+		_, err := importLegacyLate(tx, s.Dir, now)
+		return err
+	})
+	return errors.Join(lateErr, s.sweep(me, now))
+}
+
+func (s *Store) sweep(me string, now int64) error {
 	return s.Tx(func(tx *sql.Tx) error {
 		stmts := []struct {
 			q    string
