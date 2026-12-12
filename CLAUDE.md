@@ -14,21 +14,21 @@ bin/pigeonhole doctor                       # inspect a live install
 PIGEONHOLE_DASHBOARD_OUT=/tmp/d.html go test ./internal/cli -run DashboardSynthetic   # render the dashboard on synthetic data
 ```
 
-Layout: `cmd/pigeonhole` (main plus the end-to-end tests that build and run the real binary), `internal/identity` (mailbox name and repo key from git, without exec), `internal/store` (SQLite schema, every query, legacy import, the report behind stats and the dashboard), `internal/cli` (commands, hooks, guard, doctor, stats, dashboard template). `bin/pigeonhole` is the POSIX sh launcher.
+Layout: `cmd/pigeonhole` (main plus the end-to-end tests that build and run the real binary), `internal/identity` (mailbox name and repo key from git, without exec), `internal/store` (SQLite schema, every query, legacy import, the report behind stats and the dashboard), `internal/cli` (commands, hooks, guard, doctor, stats, dashboard template). `bin/pigeonhole` is the POSIX sh launcher, `install.sh` the one-line installer.
 
-CI runs gofmt, vet and `go test -race` on ubuntu and macOS, plus the manifest, closed-schema and SKILL.md checks. A `v*` tag builds `pigeonhole-{darwin,linux}-{amd64,arm64}` and attaches them to the release.
+CI runs gofmt, vet and `go test -race` on ubuntu and macOS, plus the launcher/installer syntax, manifest, closed-schema and SKILL.md checks. A `v*` tag first checks that the tag equals `cli.Version` and both `plugin.json` versions (it fails otherwise), then builds `pigeonhole-{darwin,linux}-{amd64,arm64}` and `SHA256SUMS` and attaches them to the release. It never overwrites an asset (no `--clobber`): fix a bad release by deleting it and tagging again.
 
 ## Shipping a change
 
 **Bump `version` in both `plugin.json` and `.claude-plugin/plugin.json` or the change never reaches anyone.** `claude plugin update` compares version strings, not content. With an unchanged version it prints "already at the latest version" and copies nothing, so a pushed fix silently keeps running the old code.
 
-The launcher builds the binary into `bin/.build/pigeonhole` the first time it runs and reuses it after that, so after changing Go code in a working copy, `rm -rf bin/.build` (or `go build -o bin/.build/pigeonhole ./cmd/pigeonhole`) or you keep running the old binary. Editing `hooks/hooks.json` is worse: Claude Code caches which hooks exist per installed plugin, so a newly added event — or a new entry under an existing one — stays dead until a real `claude plugin update`. Testing a new hook event against the installed plugin therefore proves nothing; wire it through `claude -p --settings <file>` instead, which reads hook config fresh.
+The launcher runs a binary only when `pigeonhole version` prints the `plugin.json` version, so a release needs a binary of that version to exist: tag it (`git tag v<version>`) and let the release workflow publish the four binaries, or `install.sh` has nothing to fetch. Where a binary is built here with Go it is `bin/.build/pigeonhole-<version>`, named for the version, so a version bump (not a code change on its own) is what switches it: after changing Go code in a working copy without bumping, `rm -rf bin/.build` or you keep running the old build. Editing `hooks/hooks.json` is worse: Claude Code caches which hooks exist per installed plugin, so a newly added event — or a new entry under an existing one — stays dead until a real `claude plugin update`. Testing a new hook event against the installed plugin therefore proves nothing; wire it through `claude -p --settings <file>` instead, which reads hook config fresh.
 
 ```sh
 go test ./...
 # bump version in plugin.json AND .claude-plugin/plugin.json
 git commit && git push
-git tag v<version> && git push --tags   # release binaries for machines without Go
+git tag v<version> && git push --tags   # publishes the binaries install.sh downloads
 claude plugin marketplace update pigeonhole
 claude plugin update pigeonhole@pigeonhole
 ```
@@ -49,7 +49,7 @@ Each of these looks like something to simplify and is load-bearing. Most were bu
 
 **The stop hook blocks once per arrival and never under `stop_hook_active`.** Either guard alone can trap an agent.
 
-**Hooks always exit 0 and print only JSON or nothing.** `cli.Hook` recovers panics, drains stdin, and skips silently when outside a git repo, when the database does not exist yet (only session-start creates it), or when `agent_id` is set (a subagent). Output goes through a `json.Encoder` with HTML escaping off so `<name>` stays readable. A hook that errors or prints to stderr shows up in the user's transcript.
+**Hooks always exit 0 and print only JSON or nothing.** `cli.Hook` recovers panics, drains stdin, and skips silently when outside a git repo, when the database does not exist yet (only session-start creates it), when `agent_id` is set (a subagent), or when the database stays locked: hooks open it with `store.HookOptions`, a 300 ms busy timeout, and a busy error is a quiet skip (the next hook catches up; an unannounced arrival stays unannounced). Commands a person runs wait up to 5 s. Output goes through a `json.Encoder` with HTML escaping off so `<name>` stays readable. A hook that errors or prints to stderr shows up in the user's transcript.
 
 **Hooks print agent names, integers and sanitized status lines. Never message bodies.** Mail is untrusted input; it enters context through `read`, framed as coming from a peer.
 
@@ -67,13 +67,15 @@ Each of these looks like something to simplify and is load-bearing. Most were bu
 
 **`status` is sanitized on write, byte-identical to the shell version.** It ends up inside hook JSON; sanitizing at the boundary lets every reader trust the column.
 
-**The hot path is the post-tool hook with no new mail.** It runs after every tool call in every session. `hooks.json` runs `bin/.build/pigeonhole` directly and falls back to the launcher only if that fails, which saves a second shell (about 5 ms on macOS, where `/bin/sh` is a bash stub). The hook opens the existing database, reads one agent row and one max(id), and writes one `hook_stats` upsert. Do not add work there that is not cheap; record anything else at the point it happens.
+**The hot path is the post-tool hook with no new mail.** It runs after every tool call in every session, through the launcher (`hooks.json` calls `bin/pigeonhole` and nothing else, so a version change always re-resolves the binary). The launcher's remembered path forks nothing: parameter expansion, the `read` builtin and `test -nt`; a test runs it with an empty PATH to keep it that way. It costs a second shell start (roughly 5 ms on macOS, where `/bin/sh` is a bash stub), which is the price of never running a stale binary. Do not add a fork before the `exec`. The hook opens the existing database, reads one agent row and one max(id), writes at most a throttled session refresh, and writes one best-effort `hook_stats` upsert after its output (bounded by the 300 ms hook timeout; the hook-health metric is wanted, so keep it). Do not add work there that is not cheap; record anything else at the point it happens.
 
-**Migration runs inside the schema transaction and never touches the old files.** The first `Open` that creates the schema imports `~/.pigeonhole/mail/` and `events.log` in the same `BEGIN IMMEDIATE`, so concurrent first runs import exactly once, and `rm pigeonhole.db` plus reinstalling 0.6 is a full rollback.
+**Migration runs inside the schema transaction and never touches the old files.** Only a database at `user_version` 0 gets the legacy import: the first `Open` creates the schema and imports `~/.pigeonhole/mail/` and `events.log` in the same `BEGIN IMMEDIATE`, so concurrent first runs import exactly once, and `rm pigeonhole.db` plus reinstalling 0.6 is a full rollback. Later schema versions are stepwise (`upgrades[n]` takes n to n+1) and never re-import. The first creation is also serialised across processes by an `flock` on `~/.pigeonhole/.init.lock` (taken only when the file is missing or `user_version` reads 0 from its header), and `open` retries `SQLITE_BUSY` with jitter for about 2 s: without both, twenty-odd processes on a fresh HOME can fail on the first statement after the WAL pragma.
+
+**A 0.x session that outlives the upgrade keeps writing into `mail/`.** `Sweep` (session-start and `sweep`) first runs `importLegacyLate`: message files whose mtime is at or after `migrated_at` (or `created_at` when nothing was migrated), and younger than `ArchiveAge`, are imported through the same unique `(to_agent, legacy_name)` index, a newer `.status` replaces an older status, a file the old plugin moved to `read/` archives the row it already imported, and sessions, edits, events and announced-marks are left alone. The `ArchiveAge` cut is what stops a swept archived message from coming back unread.
 
 **Deletion is scoped hard.** Sweep deletes only archived mail past `ArchiveAge`, events past 90 days, and expired bookkeeping (touched, warned, claims, hook stats). Unread mail is never deleted at any age; stale mailboxes are retired, not removed.
 
-**Only the stdlib and modernc.org/sqlite.** Pure Go keeps `CGO_ENABLED=0` cross-compiles working from one runner. Ideas may come from mcp_agent_mail_rust; its code may not, because its license has a rider.
+**Only the stdlib and modernc.org/sqlite.** Pure Go keeps `CGO_ENABLED=0` cross-compiles working from one runner. modernc always ships FTS5 (`TestFTS5AlwaysPresent` checks), so search has no fallback and a schema that cannot create the FTS table is an error. Ideas may come from mcp_agent_mail_rust; its code may not, because its license has a rider.
 
 ## Dual packaging
 
@@ -86,9 +88,9 @@ One tree serves two specs. Do not generate one from the other.
 
 ## Constraints
 
-`bin/pigeonhole` (the launcher) is POSIX `sh` and runs under dash and bash-as-sh: no bashisms, no arrays, no `[[`. Called as a hook it must exit 0 even with no binary and no Go; it builds in the background then, so the first hook after install is silent rather than slow.
+`bin/pigeonhole` (the launcher) is POSIX `sh` and runs under dash and bash-as-sh: no bashisms, no arrays, no `[[` (`test -nt` is the one non-POSIX test, which dash, bash and busybox all have). It resolves a binary in this order: an installed one (`~/.local/bin/pigeonhole`, else the first `pigeonhole` on PATH) whose `version` equals `plugin.json`'s, then a `go build` into `bin/.build/pigeonhole-<version>`, then nothing. It never downloads: a hook must not block or fetch code. `install.sh` is how a binary gets onto a machine without Go. Called as a hook the launcher exits 0 in every case; it builds in the background (a lock directory keeps hooks from starting one each), and only when there is neither a matching binary nor a usable Go does session-start print a `systemMessage` saying pigeonhole is inactive and which `install.sh` command to run. A failed build writes `bin/.build/failed` and is not retried for an hour, or until `go.mod` or a `.go` file is newer than the marker. `guard check` never builds either: no binary means exit 0.
 
-Binaries are not committed. A prebuilt `bin/pigeonhole-<os>-<arch>` dropped next to the launcher is used if present (that is how a machine without Go installs from a release); otherwise the launcher builds with Go.
+The pre-commit guard fails open: `guard check` exits 3 for "claimed" and recovers panics; the generated script exits 1 only on 3 and 0 otherwise, so a crash, a missing binary or a failed build never blocks a commit.
 
 Keep it one binary and one SQLite file. A change needing a server, a daemon or another dependency is the wrong change for this tool.
 
