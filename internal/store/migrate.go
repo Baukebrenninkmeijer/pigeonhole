@@ -37,6 +37,45 @@ type legacyMsg struct {
 // The old files are only read, never moved or deleted, so the shell version
 // can be reinstalled against them to roll back.
 func migrateLegacy(tx *sql.Tx, hole string, now int64) (*MigrationResult, error) {
+	return importLegacy(tx, hole, now, 0, false)
+}
+
+// importLegacyLate is the second half of coexisting with the shell version.
+// A 0.6 session that was still running when the upgrade happened keeps
+// writing into mail/ after the first import; without this its mail never
+// arrives. It imports message files modified since `since`, and a newer
+// .status. Everything the first import already took is skipped by the unique
+// (to_agent, legacy_name) index, so it is safe to run on every session start
+// and sweep. Sessions, edits, events and the announced-marks are not touched:
+// the point is that new mail gets announced.
+func importLegacyLate(tx *sql.Tx, hole string, now int64) (*MigrationResult, error) {
+	var v string
+	since := int64(0)
+	for _, key := range []string{"migrated_at", "created_at"} {
+		if err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&v); err == nil {
+			since, _ = strconv.ParseInt(v, 10, 64)
+			break
+		}
+	}
+	if since == 0 {
+		return nil, nil // a database that predates both markers has nothing to compare against
+	}
+	return importLegacy(tx, hole, now, since, true)
+}
+
+// importLegacy reads the shell version's tree. With late set it is the
+// incremental pass described at importLegacyLate: only files with an mtime at
+// or after since (the same second counts, the unique index makes a repeat
+// harmless) and only files young enough that a sweep cannot have deleted the
+// row they were imported as, which would otherwise bring it back as unread.
+func importLegacy(tx *sql.Tx, hole string, now, since int64, late bool) (*MigrationResult, error) {
+	fresh := func(p string) bool { // a file worth looking at in the late pass
+		if !late {
+			return true
+		}
+		t := mtime(p)
+		return t >= since && t > now-ArchiveAge
+	}
 	mail := filepath.Join(hole, "mail")
 	if fi, err := os.Stat(mail); err != nil || !fi.IsDir() {
 		return nil, nil
@@ -56,11 +95,12 @@ func migrateLegacy(tx *sql.Tx, hole string, now int64) (*MigrationResult, error)
 			retiredAt = now
 		}
 		status := ""
-		if b, err := os.ReadFile(filepath.Join(dir, ".status")); err == nil {
+		statusFile := filepath.Join(dir, ".status")
+		if b, err := os.ReadFile(statusFile); err == nil {
 			status = SanitizeStatus(string(b))
 		}
 		r, err := tx.Exec(`INSERT OR IGNORE INTO agents (name, joined_at, status, status_at, retired_at) VALUES (?, ?, ?, ?, ?)`,
-			name, joined, status, mtime(filepath.Join(dir, ".status")), retiredAt)
+			name, joined, status, mtime(statusFile), retiredAt)
 		if err != nil {
 			return err
 		}
@@ -69,17 +109,26 @@ func migrateLegacy(tx *sql.Tx, hole string, now int64) (*MigrationResult, error)
 			if retired {
 				res.Retired++
 			}
+		} else if late && status != "" && fresh(statusFile) {
+			// An old session posted a status after the first import; it wins
+			// only over a status older than the file.
+			if _, err := tx.Exec(`UPDATE agents SET status = ?, status_at = ? WHERE name = ? AND status_at < ?`,
+				status, mtime(statusFile), name, mtime(statusFile)); err != nil {
+				return err
+			}
 		}
-		m := marks{readSet(filepath.Join(dir, ".notified")), readSet(filepath.Join(dir, ".stopblocked"))}
-		if old, ok := boxMarks[name]; ok {
-			for k := range m.notified {
-				old.notified[k] = true
+		if !late {
+			m := marks{readSet(filepath.Join(dir, ".notified")), readSet(filepath.Join(dir, ".stopblocked"))}
+			if old, ok := boxMarks[name]; ok {
+				for k := range m.notified {
+					old.notified[k] = true
+				}
+				for k := range m.stop {
+					old.stop[k] = true
+				}
+			} else {
+				boxMarks[name] = m
 			}
-			for k := range m.stop {
-				old.stop[k] = true
-			}
-		} else {
-			boxMarks[name] = m
 		}
 		for _, sub := range []string{"", "read"} {
 			entries, _ := os.ReadDir(filepath.Join(dir, sub))
@@ -88,18 +137,26 @@ func migrateLegacy(tx *sql.Tx, hole string, now int64) (*MigrationResult, error)
 					continue
 				}
 				p := filepath.Join(dir, sub, e.Name())
+				if !fresh(p) {
+					continue
+				}
 				lm, ok := parseLegacy(p, e.Name(), name)
 				if !ok {
 					continue
 				}
 				if sub == "read" {
 					lm.archived = mtime(p)
-					if lm.archived == 0 {
+					if lm.archived == 0 || late {
+						// mv keeps the old mtime, so for a file archived
+						// after the first import "now" is the better guess.
 						lm.archived = now
 					}
 				}
 				msgs = append(msgs, lm)
 			}
+		}
+		if late {
+			return nil // sessions and edits belong to the first import
 		}
 		if entries, err := os.ReadDir(filepath.Join(dir, ".sessions")); err == nil {
 			for _, e := range entries {
@@ -154,8 +211,10 @@ func migrateLegacy(tx *sql.Tx, hole string, now int64) (*MigrationResult, error)
 	if err := boxes(mail, false); err != nil {
 		return nil, err
 	}
-	if err := boxes(filepath.Join(mail, ".retired"), true); err != nil {
-		return nil, err
+	if !late {
+		if err := boxes(filepath.Join(mail, ".retired"), true); err != nil {
+			return nil, err
+		}
 	}
 
 	// Insert in send order, so ids carry the same chronology the filenames
@@ -179,6 +238,14 @@ func migrateLegacy(tx *sql.Tx, hole string, now int64) (*MigrationResult, error)
 			return nil, err
 		}
 		if n, _ := r.RowsAffected(); n == 0 {
+			if late && m.archived > 0 {
+				// An old session archived a message this version already
+				// imported as unread: follow it.
+				if _, err := tx.Exec(`UPDATE messages SET archived_at = ?, read_at = COALESCE(read_at, ?)
+					WHERE to_agent = ? AND legacy_name = ? AND archived_at IS NULL`, m.archived, m.archived, m.to, m.name); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		id, _ := r.LastInsertId()
@@ -211,6 +278,15 @@ func migrateLegacy(tx *sql.Tx, hole string, now int64) (*MigrationResult, error)
 		if _, err := tx.Exec(`UPDATE agents SET stop_id = ? WHERE name = ?`, id, name); err != nil {
 			return nil, err
 		}
+	}
+
+	if late {
+		if res.Unread+res.Archived > 0 {
+			if err := logTx(tx, now, "migrate", "", "", 0, "late: "+res.String()); err != nil {
+				return nil, err
+			}
+		}
+		return res, nil
 	}
 
 	err := forLines(filepath.Join(hole, "events.log"), func(line string) error {
