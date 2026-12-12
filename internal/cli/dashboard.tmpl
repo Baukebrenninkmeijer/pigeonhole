@@ -113,6 +113,15 @@ dl.facts .sep{grid-column:1/-1;height:1px;background:var(--line);margin:3px 0}
 footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--line-2);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font:12px var(--mono);color:var(--ink-3)}
 @media (max-width:900px){.hero,.strip{grid-template-columns:repeat(2,1fr)}.grid2,.grid3{grid-template-columns:1fr}.meta{text-align:left}}
 @media (max-width:520px){.tbl.wrap .nm{white-space:normal;overflow-wrap:anywhere}.tbl td,.tbl th{padding-left:6px;padding-right:6px}.wrap{padding:22px 14px 40px}.kpi .n{font-size:32px}.hero,.strip{gap:10px}.fs{grid-template-columns:64px 1fr 84px;gap:8px}.hb{grid-template-columns:84px 1fr 54px 54px 54px;gap:6px;font-size:12px}.word{font-size:24px}}
+.src{font:600 10.5px/1 var(--mono);text-transform:none;letter-spacing:.02em;color:var(--ink-3);border:1px solid var(--line-2);border-radius:999px;padding:4px 8px;flex:none}
+.src.off{color:var(--stamp-ink);border-color:color-mix(in srgb,var(--stamp) 45%,var(--line))}
+.kpi.off .n{color:var(--ink-3)}
+.unavail{border:1px dashed color-mix(in srgb,var(--stamp) 55%,var(--line-2));background:color-mix(in srgb,var(--stamp-soft) 35%,var(--card));border-radius:14px;padding:20px 22px;display:grid;grid-template-columns:auto 1fr;gap:6px 16px;align-items:start}
+.unavail svg{grid-row:span 2;margin-top:2px}
+.unavail b{font-weight:600}
+.unavail p{margin:0;color:var(--ink-2);font-size:14px}
+.unavail code,.note code{font:12.5px var(--mono);background:var(--soft);border-radius:5px;padding:1px 5px}
+.pill.cl{text-transform:none;letter-spacing:0}
 </style>
 </head>
 <body>
@@ -130,50 +139,57 @@ footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--line-2);displ
     </svg>
     <div>
       <div class="word">pigeonhole</div>
-      <div class="tag">mail slots for agents working in parallel</div>
+      <div class="tag">mail through the hub, a board on this machine</div>
     </div>
   </div>
   <div class="meta">
     generated <b>{{.Generated}}</b><br>
-    {{if .HasEvents}}event log since {{.LogSince}} · {{.R.ParticipatingAgents}} agent(s) active{{else}}no events recorded yet{{end}}
+    {{if .Hub}}hub mail, last {{.Hub.Days}} days · {{.Hub.KPIs.ActiveAgents}} of {{.Hub.KPIs.Agents}} agent(s) seen today{{else}}hub unavailable · local numbers only{{end}}
   </div>
 </header>
 
 <section class="hero" aria-label="key numbers">
+  {{if .Hub}}
   <div class="kpi">
-    <div class="n">{{.R.Live}}</div>
-    <div class="l">on the roster</div>
-    <div class="s">{{.R.LiveWithStatus}} with a status · {{.R.Mailboxes}} mailboxes</div>
+    <div class="n">{{.Hub.KPIs.Messages}}</div>
+    <div class="l">messages</div>
+    <div class="s">last {{.Hub.Days}} days · {{.Hub.KPIs.OpenAsks}} ask(s) unanswered</div>
   </div>
-  <div class="kpi{{if .R.Unread}} hot{{end}}">
-    <div class="n">{{.R.Unread}}</div>
+  <div class="kpi{{if .Hub.KPIs.Unread}} hot{{end}}">
+    <div class="n">{{.Hub.KPIs.Unread}}</div>
     <div class="l">unread now</div>
-    <div class="s">{{.R.UnreadOver1d}} waiting over a day</div>
+    <div class="s">across every agent on the hub</div>
   </div>
   <div class="kpi">
     <div class="n">{{.TTRMedian}}</div>
     <div class="l">median time to read</div>
-    <div class="s">p90 {{.TTRP90}} · {{len .R.ReadLatency}} message(s)</div>
+    <div class="s">read rate {{.ReadRate}} · reply rate {{.ReplyRate}}</div>
   </div>
+  {{else}}
+  <div class="kpi off"><div class="n">–</div><div class="l">messages</div><div class="s">hub unavailable</div></div>
+  <div class="kpi off"><div class="n">–</div><div class="l">unread now</div><div class="s">hub unavailable</div></div>
+  <div class="kpi off"><div class="n">–</div><div class="l">median time to read</div><div class="s">hub unavailable</div></div>
+  {{end}}
   <div class="kpi">
-    <div class="n">{{.ReadRate}}</div>
-    <div class="l">read rate</div>
-    <div class="s">{{.R.Archived}} archived of {{.R.Archived}} + {{.R.Unread}} on disk</div>
+    <div class="n">{{.L.Live}}</div>
+    <div class="l">on the board</div>
+    <div class="s">{{.L.LiveWithStatus}} with a status · {{.L.Known}} worktrees here</div>
   </div>
 </section>
 <section class="strip" aria-label="more numbers">
-  <div class="mini"><span class="l">reply rate</span><span class="n">{{.ReplyRate}}</span></div>
-  <div class="mini"><span class="l">median time to reply</span><span class="n">{{.ReplyMedian}}</span></div>
-  <div class="mini"><span class="l">collision warnings</span><span class="n">{{index .R.Totals "warn"}}</span></div>
-  <div class="mini"><span class="l">shared worktrees</span><span class="n">{{.R.SharedMailboxes}}</span></div>
+  <div class="mini"><span class="l">collision warnings</span><span class="n">{{index .L.Totals "warn"}}</span></div>
+  <div class="mini"><span class="l">claims active</span><span class="n">{{.L.ClaimsActive}}</span></div>
+  <div class="mini"><span class="l">shared worktrees</span><span class="n">{{.L.SharedWorktrees}}</span></div>
+  <div class="mini"><span class="l">failed pushes</span><span class="n">{{if .Hub}}{{.Hub.KPIs.FailedDeliveries}}{{else}}–{{end}}</span></div>
 </section>
 
-<h2>Delivery</h2>
+<h2>Mail <span class="src{{if not .Hub}} off{{end}}">{{if .Hub}}from the hub{{else}}hub unavailable{{end}}</span></h2>
+{{if .Hub}}
 <div class="grid3">
   <div class="card">
     <h3>From send to reply</h3>
-    <p class="sub">Each message sent through this version, and how far it got.</p>
-    {{if .R.Funnel.Sent}}
+    <p class="sub">Every receipt in the last {{.Hub.Days}} days, and how far it got. A room post counts once per recipient.</p>
+    {{if .Hub.Funnel.Sent}}
     <div class="funnel">
       {{range .Funnel}}
       <div class="fs">
@@ -183,18 +199,16 @@ footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--line-2);displ
       </div>
       {{end}}
     </div>
-    <div class="chips">
-      {{range .Channels}}<span class="chip">{{.Label}}<b>{{.N}}</b></span>{{end}}
-    </div>
-    <p class="note">Noticed means a hook announced it or the recipient read it anyway; the chips count notices by channel.</p>
+    {{if .Pushes}}<div class="chips">{{range .Pushes}}<span class="chip">{{.Label}}<b>{{.N}}</b></span>{{end}}</div>{{end}}
+    <p class="note">Delivered means it showed up in the recipient's inbox; read means the recipient archived it or replied.</p>
     {{else}}
-    <div class="empty"><b>No mail sent yet</b>Once agents send each other notes, this shows how many were noticed, read and answered.</div>
+    <div class="empty"><b>No mail in this window</b>Once agents write to each other, this shows how much was delivered, read and answered.</div>
     {{end}}
   </div>
   <div class="card">
     <h3>Unread mail by age</h3>
-    <p class="sub">Unread mail is never deleted, so old mail here means a recipient that has not been back.</p>
-    {{if .R.Unread}}
+    <p class="sub">Mail waiting in any agent's inbox. Old mail here means a recipient that has not been back.</p>
+    {{if .Hub.KPIs.Unread}}
     <div class="ages">
       {{range .Aging}}
       <div class="age{{if .Hot}} hot{{end}}"><span>{{.Label}}</span><div class="t"><div class="f" style="width:{{.Width}}%"></div></div><span class="c">{{.N}}</span></div>
@@ -206,12 +220,11 @@ footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--line-2);displ
   </div>
 </div>
 
-<h2>Trends</h2>
-<div class="card">
-  <h3>Last 30 days</h3>
-  <p class="sub">Messages sent and read per UTC day. {{.Trend.TotalSend}} sent, {{.Trend.TotalRead}} read.</p>
+<div class="card" style="margin-top:14px">
+  <h3>Last {{.Hub.Days}} days</h3>
+  <p class="sub">Messages sent and read per day. {{.Trend.TotalSend}} sent, {{.Trend.TotalRead}} read.</p>
   {{if .Trend.Empty}}
-  <div class="empty"><b>Quiet month</b>Nothing was sent or read in the last 30 days.</div>
+  <div class="empty"><b>Quiet fortnight</b>Nothing was sent or read in this window.</div>
   {{else}}
   <svg class="chart" viewBox="0 0 {{.Trend.W}} {{.Trend.H}}" role="img" aria-label="messages sent and read per day">
     {{range .Trend.Grid}}<line class="gl" x1="40" x2="{{$.Trend.W}}" y1="{{.Y}}" y2="{{.Y}}"/><text x="32" y="{{.Y}}" dy="4" text-anchor="end">{{.Label}}</text>{{end}}
@@ -225,21 +238,105 @@ footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--line-2);displ
   {{end}}
 </div>
 
-<div class="grid2" style="margin-top:14px">
-  <div class="card">
-    <h3>Time to read</h3>
-    <p class="sub">From send to first read. Single-session mailboxes {{.LatSingle}}, shared ones {{.LatShared}} (medians).</p>
-    {{if .TTR.Empty}}
-    <div class="empty"><b>Nothing read yet</b>Read times appear once a message is opened or archived.</div>
-    {{else}}
-    <svg class="chart" viewBox="0 0 {{.TTR.W}} {{.TTR.H}}" role="img" aria-label="distribution of time to read">
-      {{range .TTR.Bars}}<rect class="bar{{if .Hot}} hot{{end}}" x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="{{.H}}" rx="3"><title>{{.Label}}: {{.N}}</title></rect>{{if .N}}<text class="bn" x="{{.LX}}" y="{{.Y}}" dy="-6" text-anchor="middle">{{.N}}</text>{{end}}<text x="{{.LX}}" y="{{.LY}}" text-anchor="middle">{{.Label}}</text>{{end}}
-    </svg>
+<div class="card" style="margin-top:14px">
+  <h3>Agents on the hub</h3>
+  <p class="sub">Every agent the hub knows, worktrees and the rest, most recently seen first.</p>
+  {{if .HubAgents}}
+  <div class="scroll">
+  <table class="tbl">
+    <thead><tr><th>agent</th><th>client</th><th class="num">sent</th><th class="num">recv</th><th class="num">read</th><th class="num">time to read</th><th class="num">unread</th><th class="num">last seen</th><th>status</th></tr></thead>
+    <tbody>
+    {{range .HubAgents}}
+    <tr>
+      <td class="nm">{{.Name}}</td>
+      <td>{{if .Client}}<span class="pill cl{{if .Active}} live{{end}}">{{.Client}}</span>{{end}}</td>
+      <td class="num">{{.Sent}}</td>
+      <td class="num">{{.Received}}</td>
+      <td class="num">{{.ReadRate}}</td>
+      <td class="num">{{.TTR}}</td>
+      <td class="num">{{if .Unread}}<span class="pill gone">{{.Unread}}</span>{{else}}0{{end}}</td>
+      <td class="num">{{ago .LastSeen}}</td>
+      <td class="st">{{.Status}}</td>
+    </tr>
     {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{if .MoreHub}}<p class="note">and {{.MoreHub}} more; run <code>pigeonhole stats</code> for the full list.</p>{{end}}
+  {{else}}
+  <div class="empty"><b>Nobody on the hub yet</b>Agents appear once they make their first call.</div>
+  {{end}}
+</div>
+{{else}}
+<div class="unavail" role="status">
+  <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#d9642c" stroke-width="2"/><path d="M12 7v6" stroke="#d9642c" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.3" fill="#d9642c"/></svg>
+  <b>Mail numbers are unavailable</b>
+  <p>The hub at <code>{{.HubURL}}</code> did not answer: {{.HubErr}}. Mail lives only in the hub, so its funnel, trend and agents show up here once it is back. Everything below is from this machine and current. Sends made meanwhile wait in the local outbox.</p>
+</div>
+{{end}}
+
+<h2>This machine <span class="src">local</span></h2>
+<div class="grid2">
+  <div class="card">
+    <h3>Sessions and the board</h3>
+    <p class="sub">Several sessions in one worktree share one name, so one session can see a notice another acts on.</p>
+    <dl class="facts">
+      <dt>worktrees on the board (joined in 2 days)</dt><dd>{{.L.Live}}</dd>
+      <dt>... with a status line</dt><dd>{{.L.LiveWithStatus}}</dd>
+      <dt>retired (quiet for 31 days)</dt><dd>{{.L.Retired}}</dd>
+      <div class="sep"></div>
+      <dt>worktrees that had several sessions at once</dt><dd>{{.L.SharedWorktrees}}</dd>
+      <dt>most sessions at once{{if .L.MaxConcurrentBox}} ({{.L.MaxConcurrentBox}}){{end}}</dt><dd>{{.L.MaxConcurrency}}</dd>
+      <dt>status updates</dt><dd>{{index .L.Totals "status"}}</dd>
+    </dl>
   </div>
   <div class="card">
+    <h3>Collisions</h3>
+    <p class="sub">Warnings before editing a file a sibling worktree touched or claimed.</p>
+    <dl class="facts">
+      <dt>edits tracked</dt><dd>{{index .L.Totals "edit"}}</dd>
+      <dt>collision warnings shown</dt><dd>{{index .L.Totals "warn"}}</dd>
+      <dt>answered with a message to that peer in 10 min</dt><dd>{{.L.WarningsCoordinated}} ({{.WarnAnswered}})</dd>
+      <div class="sep"></div>
+      <dt>claims active</dt><dd>{{.L.ClaimsActive}}</dd>
+      <dt>claims expired or released</dt><dd>{{.L.ClaimsExpired}}</dd>
+      <dt>commits refused by the guard</dt><dd>{{index .L.Totals "guard-block"}}</dd>
+    </dl>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>Worktrees</h3>
+  <p class="sub">Claude Code sessions on this machine, from the local board.</p>
+  {{if .Agents}}
+  <div class="scroll">
+  <table class="tbl">
+    <thead><tr><th>worktree</th><th></th><th class="num">sessions</th><th class="num">edits</th><th class="num">warned</th><th class="num">last seen</th><th>working on</th></tr></thead>
+    <tbody>
+    {{range .Agents}}
+    <tr>
+      <td class="nm">{{.Name}}</td>
+      <td>{{if .Retired}}<span class="pill ret">retired</span>{{else if .OnRoster}}<span class="pill live">live</span>{{else}}<span class="pill quiet">quiet</span>{{end}}</td>
+      <td class="num">{{.Sessions}}{{if gt .MaxConcurrent 1}} <span class="pill">×{{.MaxConcurrent}}</span>{{end}}</td>
+      <td class="num">{{.Edits}}</td>
+      <td class="num">{{.Warned}}</td>
+      <td class="num">{{ago .LastSeen}}</td>
+      <td class="st">{{.Status}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{if .MoreAgents}}<p class="note">and {{.MoreAgents}} more; run <code>pigeonhole stats</code> for the full list.</p>{{end}}
+  {{else}}
+  <div class="empty"><b>Nobody here yet</b>Worktrees appear once they join, which the session-start hook does for you.</div>
+  {{end}}
+</div>
+
+<div class="grid2" style="margin-top:14px">
+  <div class="card">
     <h3>When agents are busy</h3>
-    <p class="sub">Sends, reads, edits and status updates by weekday and hour, last 4 weeks, local time.</p>
+    <p class="sub">Sends, edits, claims and status updates by weekday and hour, last 4 weeks, local time.</p>
     {{if .Heat.Empty}}
     <div class="empty"><b>No activity yet</b>The heatmap fills in as agents work.</div>
     {{else}}
@@ -251,119 +348,22 @@ footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--line-2);displ
     <div class="legend">less {{range .Heat.Legend}}<span class="lg{{.}}"></span>{{end}} more</div>
     {{end}}
   </div>
-</div>
-
-<h2>Sessions and coordination</h2>
-<div class="grid2">
   <div class="card">
-    <h3>Shared worktrees</h3>
-    <p class="sub">Several sessions in one worktree share one mailbox, so one session can see a notice another never acts on.</p>
-    <dl class="facts">
-      <dt>worktrees that had several sessions at once</dt><dd>{{.R.SharedMailboxes}}</dd>
-      <dt>most sessions at once{{if .R.MaxConcurrentBox}} ({{.R.MaxConcurrentBox}}){{end}}</dt><dd>{{.R.MaxConcurrency}}</dd>
-      <dt>unread mail in shared mailboxes</dt><dd>{{.R.UnreadShared}}</dd>
-      <div class="sep"></div>
-      <dt>notices shown</dt><dd>{{index .R.Totals "notify"}}</dd>
-      <dt>followed by an archive within 30 min</dt><dd>{{.R.NoticesActedArchive}}</dd>
-      <dt>ignored by the session that saw them</dt><dd>{{.R.NoticesUnacted}} of {{.R.NoticesWithSession}}</dd>
-      <dt>stops blocked for unread mail</dt><dd>{{index .R.Totals "block"}}</dd>
-    </dl>
-  </div>
-  <div class="card">
-    <h3>Collisions</h3>
-    <p class="sub">Warnings before editing a file a sibling worktree touched or claimed.</p>
-    <dl class="facts">
-      <dt>edits tracked</dt><dd>{{index .R.Totals "edit"}}</dd>
-      <dt>collision warnings shown</dt><dd>{{index .R.Totals "warn"}}</dd>
-      <dt>answered with a message to that peer in 10 min</dt><dd>{{.R.WarningsCoordinated}} ({{.WarnAnswered}})</dd>
-      <div class="sep"></div>
-      <dt>claims active</dt><dd>{{.R.ClaimsActive}}</dd>
-      <dt>claims expired or released</dt><dd>{{.R.ClaimsExpired}}</dd>
-      <dt>commits refused by the guard</dt><dd>{{index .R.Totals "guard-block"}}</dd>
-      <dt>status updates</dt><dd>{{index .R.Totals "status"}}</dd>
-    </dl>
-  </div>
-</div>
-
-<h2>Agents</h2>
-<div class="card">
-  {{if .Agents}}
-  <div class="scroll">
-  <table class="tbl">
-    <thead><tr><th>agent</th><th></th><th class="num">sent</th><th class="num">recv</th><th class="num">read</th><th class="num">time to read</th><th class="num">sessions</th><th class="num">last seen</th><th>working on</th></tr></thead>
-    <tbody>
-    {{range .Agents}}
-    <tr>
-      <td class="nm">{{.Name}}</td>
-      <td>{{if .Gone}}<span class="pill gone">gone · {{.Unread}} unread</span>{{else if .Retired}}<span class="pill ret">retired</span>{{else if .OnRoster}}<span class="pill live">live</span>{{else}}<span class="pill quiet">quiet</span>{{end}}</td>
-      <td class="num">{{.Sent}}</td>
-      <td class="num">{{.Received}}</td>
-      <td class="num">{{pct .Archived .Received}}</td>
-      <td class="num">{{if ge .MedianRead 0}}{{dur .MedianRead}}{{else}}–{{end}}</td>
-      <td class="num">{{.Sessions}}{{if gt .MaxConcurrent 1}} <span class="pill">×{{.MaxConcurrent}}</span>{{end}}</td>
-      <td class="num">{{ago .LastSeen}}</td>
-      <td class="st">{{.Status}}</td>
-    </tr>
+    <h3>Hook health</h3>
+    <p class="sub">Runs in the last 7 days. Durations are measured inside the binary, bucketed, and exclude process start-up; a hub check is capped at one second.</p>
+    {{if .Hooks}}
+    <div class="hb head"><span>hook</span><span>runs</span><span class="r">7 days</span><span class="r">p50</span><span class="r">p95</span></div>
+    {{range .Hooks}}
+    <div class="hb"><span>{{.Hook}}</span><div class="t"><div class="f" style="width:{{.Width}}%"></div></div><span class="r">{{.N7}}</span><span class="r">{{.P50}}</span><span class="r">{{.P95}}</span></div>
     {{end}}
-    </tbody>
-  </table>
-  </div>
-  {{if .MoreAgents}}<p class="note">and {{.MoreAgents}} more; run <code>pigeonhole stats</code> for the full list.</p>{{end}}
-  {{else}}
-  <div class="empty"><b>Nobody here yet</b>Agents appear once they join, which the session-start hook does for you.</div>
-  {{end}}
-</div>
-
-<div class="grid2" style="margin-top:14px">
-  <div class="card">
-    <h3>Oldest unread</h3>
-    <p class="sub">Who is waiting on mail, by age. Message text never appears here.</p>
-    {{if .R.OldestUnread}}
-    <div class="scroll">
-    <table class="tbl wrap">
-      <thead><tr><th>#</th><th>to</th><th>from</th><th class="num">age</th></tr></thead>
-      <tbody>
-      {{range .R.OldestUnread}}
-      <tr><td class="num">{{.ID}}</td><td class="nm">{{.To}} {{if .Gone}}<span class="pill gone">gone</span>{{end}}</td><td class="nm">{{.From}}</td><td class="num">{{dur .Age}}</td></tr>
-      {{end}}
-      </tbody>
-    </table>
-    </div>
     {{else}}
-    <div class="empty"><b>Nothing waiting</b>Every message has been archived.</div>
+    <div class="empty"><b>No hook runs recorded</b>Hooks record a run once the plugin is installed in Claude Code.</div>
     {{end}}
   </div>
-  <div class="card">
-    <h3>Who writes to whom</h3>
-    <p class="sub">The busiest sender and recipient pairs.</p>
-    {{if .R.TopPairs}}
-    <div class="scroll">
-    <table class="tbl wrap">
-      <thead><tr><th>pair</th><th class="num">messages</th></tr></thead>
-      <tbody>{{range .R.TopPairs}}<tr><td class="nm">{{.Label}}</td><td class="num">{{.N}}</td></tr>{{end}}</tbody>
-    </table>
-    </div>
-    {{else}}
-    <div class="empty"><b>No conversations yet</b>Pairs show up after the first send.</div>
-    {{end}}
-  </div>
-</div>
-
-<h2>Hook health</h2>
-<div class="card">
-  {{if .Hooks}}
-  <div class="hb head"><span>hook</span><span>runs</span><span class="r">7 days</span><span class="r">p50</span><span class="r">p95</span></div>
-  {{range .Hooks}}
-  <div class="hb"><span>{{.Hook}}</span><div class="t"><div class="f" style="width:{{.Width}}%"></div></div><span class="r">{{.N7}}</span><span class="r">{{.P50}}</span><span class="r">{{.P95}}</span></div>
-  {{end}}
-  <p class="note">Durations are measured inside the binary, bucketed, and exclude process start-up.</p>
-  {{else}}
-  <div class="empty"><b>No hook runs recorded</b>Hooks record a run once the plugin is installed in Claude Code.</div>
-  {{end}}
 </div>
 
 <footer>
-  <span>one file, no scripts, no network · regenerate with <b>pigeonhole dashboard</b></span>
+  <span>one file, no scripts, no network · regenerate with <b>pigeonhole dashboard</b>{{if .LogSince}} · local log since {{.LogSince}}{{end}}</span>
   <span>pigeonhole {{.Version}}</span>
 </footer>
 </div>

@@ -6,9 +6,11 @@ import (
 	"html/template"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/Baukebrenninkmeijer/pigeonhole/internal/hub"
 	"github.com/Baukebrenninkmeijer/pigeonhole/internal/store"
 )
 
@@ -31,16 +33,14 @@ func (a *App) dashboard() error {
 	return nil
 }
 
-func writeDashboard(path string, r *store.Report, now time.Time) error {
+func writeDashboard(path string, r *fullReport, now time.Time) error {
 	t, err := template.New("d").Funcs(template.FuncMap{
-		"dur": dur,
 		"ago": func(t int64) string {
 			if t <= 0 {
 				return "never"
 			}
-			return hms(r.Now-t) + " ago"
+			return hms(now.Unix()-t) + " ago"
 		},
-		"pct": func(a, b int) string { return pct(a, b) },
 	}).Parse(dashboardTmpl)
 	if err != nil {
 		return err
@@ -62,42 +62,48 @@ func writeDashboard(path string, r *store.Report, now time.Time) error {
 }
 
 // view is the report with chart geometry precomputed, so the template only
-// places numbers.
+// places numbers. Hub is nil when the hub did not answer; the template then
+// shows the mail section as unavailable and every local section as usual.
 type view struct {
-	R         *store.Report
+	L         *store.Report
+	Hub       *hub.Stats
+	HubURL    string
+	HubErr    string
 	Version   string
 	Generated string
 	LogSince  string
-	HasEvents bool
-	HasMail   bool
 
-	TTRMedian, TTRP90 string
-	ReadRate          string
-	ReplyRate         string
-	ReplyMedian       string
+	TTRMedian string
+	ReadRate  string
+	ReplyRate string
+	Funnel    []funnelStep
+	Trend     trendChart
+	Aging     []agingBar
+	HubAgents []hubAgentRow
+	MoreHub   int
+	Pushes    []store.Count
 
-	Funnel   []funnelStep
-	Channels []store.Count
-
-	Trend trendChart
-	TTR   barChart
-	Aging []agingBar
-	Heat  heatmap
-
+	Heat         heatmap
 	WarnAnswered string
 	Hooks        []hookBar
 	Agents       []store.AgentRow
 	MoreAgents   int
-	LatSingle    string
-	LatShared    string
+}
+
+type hubAgentRow struct {
+	Name, Client, Status string
+	Sent, Received       int
+	Unread               int
+	ReadRate, TTR        string
+	LastSeen             int64
+	Active               bool
 }
 
 type funnelStep struct {
-	Label   string
-	N       int
-	Width   int // percent of sent
-	OfPrev  string
-	OfTotal string
+	Label  string
+	N      int
+	Width  int // percent of sent
+	OfPrev string
 }
 
 type trendChart struct {
@@ -119,20 +125,6 @@ type gridLine struct {
 type axisLabel struct {
 	X     float64
 	Label string
-}
-
-type barChart struct {
-	W, H  int
-	Bars  []bar
-	Empty bool
-}
-
-type bar struct {
-	X, Y, W, H float64
-	LX, LY     float64
-	Label      string
-	N          int
-	Hot        bool
 }
 
 type agingBar struct {
@@ -162,60 +154,24 @@ type hookBar struct {
 	Width int
 }
 
-func buildView(r *store.Report, now time.Time) view {
+// dayPoint is one day of the trend chart.
+type dayPoint struct {
+	Label      string
+	Sent, Read int
+}
+
+func buildView(fr *fullReport, now time.Time) view {
+	r := fr.Local
 	v := view{
-		R:         r,
+		L: r, Hub: fr.Hub, HubURL: fr.HubURL, HubErr: fr.HubErr,
 		Version:   Version,
 		Generated: now.Format("Mon 2 Jan 2006, 15:04 MST"),
-		HasEvents: r.LogSince > 0,
-		HasMail:   r.Funnel.Sent > 0 || r.Unread > 0 || r.Archived > 0,
-		TTRMedian: dur(store.Median(r.ReadLatency)),
-		TTRP90:    dur(store.Percentile(r.ReadLatency, 0.9)),
-		ReadRate:  pct(r.Archived, r.Archived+r.Unread),
-		ReplyRate: pct(r.Replied, r.Received),
-		LatSingle: dur(store.Median(r.LatencySingle)),
-		LatShared: dur(store.Median(r.LatencyShared)),
 	}
-	v.ReplyMedian = dur(store.Median(r.ReplyLatency))
 	if r.LogSince > 0 {
 		v.LogSince = time.Unix(r.LogSince, 0).Format("2 Jan 2006")
 	}
 	v.WarnAnswered = pct(r.WarningsCoordinated, r.Totals["warn"])
-
-	f := r.Funnel
-	steps := []struct {
-		label string
-		n     int
-	}{{"sent", f.Sent}, {"noticed", f.Noticed}, {"read", f.Read}, {"replied", f.Replied}}
-	for i, s := range steps {
-		st := funnelStep{Label: s.label, N: s.n, Width: max(store.Pct(s.n, f.Sent), 0), OfTotal: pct(s.n, f.Sent)}
-		if i > 0 {
-			st.OfPrev = pct(s.n, steps[i-1].n)
-		}
-		v.Funnel = append(v.Funnel, st)
-	}
-	v.Channels = []store.Count{
-		{Label: "prompt", N: f.ByChannel["prompt"]},
-		{Label: "after a tool call", N: f.ByChannel["post-tool"]},
-		{Label: "blocked stop", N: r.Totals["block"]},
-		{Label: "session start", N: f.ByChannel["session-start"]},
-	}
-
-	v.Trend = buildTrend(r.Days)
-	v.TTR = buildBars(r.ReadLatencyHist, 360, 180)
-	maxAge := 0
-	for _, b := range r.Aging {
-		maxAge = max(maxAge, b.N)
-	}
-	for i, b := range r.Aging {
-		w := 0
-		if maxAge > 0 {
-			w = b.N * 100 / maxAge
-		}
-		v.Aging = append(v.Aging, agingBar{Label: b.Label, N: b.N, Width: w, Hot: i == len(r.Aging)-1 && b.N > 0})
-	}
 	v.Heat = buildHeat(r)
-
 	maxRuns := 0
 	for _, h := range r.Hooks {
 		maxRuns = max(maxRuns, h.N)
@@ -228,16 +184,90 @@ func buildView(r *store.Report, now time.Time) view {
 		v.MoreAgents = len(v.Agents) - 40
 		v.Agents = v.Agents[:40]
 	}
+
+	h := fr.Hub
+	if h == nil {
+		return v
+	}
+	f := h.Funnel
+	v.TTRMedian = durp(h.KPIs.MedianReadS)
+	v.ReadRate = pct(f.Read, f.Sent)
+	v.ReplyRate = pct(f.Replied, f.Sent)
+	steps := []struct {
+		label string
+		n     int
+	}{{"sent", f.Sent}, {"delivered", f.Delivered}, {"read", f.Read}, {"replied", f.Replied}}
+	for i, s := range steps {
+		st := funnelStep{Label: s.label, N: s.n, Width: max(store.Pct(s.n, f.Sent), 0)}
+		if i > 0 {
+			st.OfPrev = pct(s.n, steps[i-1].n)
+		}
+		v.Funnel = append(v.Funnel, st)
+	}
+	var days []dayPoint
+	for _, d := range h.Daily {
+		label := d.Day
+		if t, err := time.Parse("2006-01-02", d.Day); err == nil {
+			label = t.Format("2 Jan")
+		}
+		days = append(days, dayPoint{Label: label, Sent: d.Sent, Read: d.Read})
+	}
+	v.Trend = buildTrend(days)
+	maxAge := 0
+	for _, b := range hub.AgingBuckets {
+		maxAge = max(maxAge, h.Aging[b])
+	}
+	for i, b := range hub.AgingBuckets {
+		n := h.Aging[b]
+		w := 0
+		if maxAge > 0 {
+			w = n * 100 / maxAge
+		}
+		v.Aging = append(v.Aging, agingBar{Label: b, N: n, Width: w, Hot: i == len(hub.AgingBuckets)-1 && n > 0})
+	}
+	for _, ag := range h.Agents {
+		row := hubAgentRow{Name: hub.Name(ag.Name), Sent: ag.Sent, Received: ag.Received, Unread: ag.Unread,
+			ReadRate: "–", TTR: durp(ag.MedianReadS)}
+		if ag.MedianReadS == nil {
+			row.TTR = "–"
+		}
+		if ag.Client != nil {
+			row.Client = hub.Name(*ag.Client)
+		}
+		if ag.Status != nil {
+			row.Status = clip(strings.Join(strings.Fields(*ag.Status), " "), 120)
+		}
+		if ag.ReadRate != nil {
+			row.ReadRate = fmt.Sprintf("%d%%", int(*ag.ReadRate*100+0.5))
+		}
+		if ag.LastSeen != nil {
+			row.LastSeen = *ag.LastSeen
+			row.Active = h.Now-*ag.LastSeen < store.Day
+		}
+		v.HubAgents = append(v.HubAgents, row)
+	}
+	// Most recently seen first: the table answers "who is around".
+	sort.SliceStable(v.HubAgents, func(i, j int) bool { return v.HubAgents[i].LastSeen > v.HubAgents[j].LastSeen })
+	if len(v.HubAgents) > 40 {
+		v.MoreHub = len(v.HubAgents) - 40
+		v.HubAgents = v.HubAgents[:40]
+	}
+	for _, t := range []string{"hermes", "discord"} {
+		if d, ok := h.Deliveries[t]; ok && d.Configured {
+			v.Pushes = append(v.Pushes,
+				store.Count{Label: t + " ok", N: d.OK}, store.Count{Label: t + " pending", N: d.Pending}, store.Count{Label: t + " failed", N: d.Failed})
+		}
+	}
 	return v
 }
 
-func buildTrend(days []store.DayRow) trendChart {
+func buildTrend(days []dayPoint) trendChart {
 	c := trendChart{W: 720, H: 220}
 	const padL, padR, padT, padB = 40.0, 14.0, 14.0, 30.0
 	maxV := 0
 	for _, d := range days {
-		maxV = max(maxV, d.Send, d.Read)
-		c.TotalSend += d.Send
+		maxV = max(maxV, d.Sent, d.Read)
+		c.TotalSend += d.Sent
 		c.TotalRead += d.Read
 	}
 	c.Empty = maxV == 0
@@ -255,23 +285,27 @@ func buildTrend(days []store.DayRow) trendChart {
 	var area, line, read strings.Builder
 	fmt.Fprintf(&area, "M%.1f,%.1f", x(0), base)
 	for i, d := range days {
-		fmt.Fprintf(&area, " L%.1f,%.1f", x(i), y(d.Send))
+		fmt.Fprintf(&area, " L%.1f,%.1f", x(i), y(d.Sent))
 		sep := " "
 		if i == 0 {
 			sep = ""
 		}
-		fmt.Fprintf(&line, "%s%.1f,%.1f", sep, x(i), y(d.Send))
+		fmt.Fprintf(&line, "%s%.1f,%.1f", sep, x(i), y(d.Sent))
 		fmt.Fprintf(&read, "%s%.1f,%.1f", sep, x(i), y(d.Read))
 	}
 	fmt.Fprintf(&area, " L%.1f,%.1f Z", x(n-1), base)
 	c.SendArea, c.SendLine, c.ReadLine = area.String(), line.String(), read.String()
-	c.LastX, c.LastSendY = x(n-1), y(days[n-1].Send)
+	c.LastX, c.LastSendY = x(n-1), y(days[n-1].Sent)
 	for _, g := range []int{0, top / 2, top} {
 		c.Grid = append(c.Grid, gridLine{Y: y(g), Label: fmt.Sprint(g)})
 	}
-	for i := 0; i < n; i += 7 {
+	step := 7
+	if n <= 21 {
+		step = 3
+	}
+	for i := 0; i < n; i += step {
 		j := n - 1 - i // label from the right so today is always marked
-		c.XLabels = append(c.XLabels, axisLabel{X: x(j), Label: time.Unix(days[j].Day*store.Day, 0).UTC().Format("2 Jan")})
+		c.XLabels = append(c.XLabels, axisLabel{X: x(j), Label: days[j].Label})
 	}
 	return c
 }
@@ -288,36 +322,6 @@ func niceCeil(v int) int {
 		}
 		p *= 10
 	}
-}
-
-func buildBars(b []store.Bucket, w, h int) barChart {
-	c := barChart{W: w, H: h}
-	const padL, padR, padT, padB = 8.0, 8.0, 20.0, 26.0
-	maxV := 0
-	for _, x := range b {
-		maxV = max(maxV, x.N)
-	}
-	c.Empty = maxV == 0
-	n := float64(len(b))
-	slot := (float64(w) - padL - padR) / n
-	ih := float64(h) - padT - padB
-	for i, x := range b {
-		bh := 0.0
-		if maxV > 0 {
-			bh = ih * float64(x.N) / float64(maxV)
-		}
-		if x.N > 0 && bh < 2 {
-			bh = 2
-		}
-		bx := padL + float64(i)*slot + slot*0.14
-		bw := slot * 0.72
-		c.Bars = append(c.Bars, bar{
-			X: bx, W: bw, Y: padT + ih - bh, H: bh,
-			LX: bx + bw/2, LY: float64(h) - 8,
-			Label: x.Label, N: x.N, Hot: i == len(b)-1 && x.N > 0,
-		})
-	}
-	return c
 }
 
 func buildHeat(r *store.Report) heatmap {

@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-// Agent is one mailbox.
+// Agent is one worktree on this machine.
 type Agent struct {
 	Name       string
 	RepoKey    string
@@ -16,19 +16,20 @@ type Agent struct {
 	Retired    bool
 	NotifiedID int64
 	StopID     int64
+	CheckedAt  int64
 }
 
-const agentCols = `name, repo_key, worktree, joined_at, status, status_at, retired_at, notified_id, stop_id`
+const agentCols = `name, repo_key, worktree, joined_at, status, status_at, retired_at, notified_id, stop_id, checked_at`
 
 func scanAgent(sc interface{ Scan(...any) error }) (Agent, error) {
 	var a Agent
 	var retired sql.NullInt64
-	err := sc.Scan(&a.Name, &a.RepoKey, &a.Worktree, &a.JoinedAt, &a.Status, &a.StatusAt, &retired, &a.NotifiedID, &a.StopID)
+	err := sc.Scan(&a.Name, &a.RepoKey, &a.Worktree, &a.JoinedAt, &a.Status, &a.StatusAt, &retired, &a.NotifiedID, &a.StopID, &a.CheckedAt)
 	a.Retired = retired.Valid
 	return a, err
 }
 
-// Agent returns one mailbox, or nil if it does not exist.
+// Agent returns one agent, or nil if it does not exist.
 func (s *Store) Agent(name string) (*Agent, error) {
 	a, err := scanAgent(s.DB.QueryRow(`SELECT `+agentCols+` FROM agents WHERE name = ?`, name))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -40,7 +41,7 @@ func (s *Store) Agent(name string) (*Agent, error) {
 	return &a, nil
 }
 
-// Agents returns every mailbox, retired ones included.
+// Agents returns every agent, retired ones included.
 func (s *Store) Agents() ([]Agent, error) {
 	rows, err := s.DB.Query(`SELECT ` + agentCols + ` FROM agents ORDER BY name`)
 	if err != nil {
@@ -69,8 +70,7 @@ func joinTx(tx *sql.Tx, name, repoKey, worktree string, now int64) error {
 	return err
 }
 
-// Join creates or refreshes a mailbox. Joining a retired mailbox brings it
-// and its unread mail back.
+// Join creates or refreshes an agent. Joining a retired one brings it back.
 func (s *Store) Join(name, repoKey, worktree, session string, now int64) error {
 	return s.Tx(func(tx *sql.Tx) error {
 		if err := joinTx(tx, name, repoKey, worktree, now); err != nil {
@@ -181,4 +181,43 @@ func (s *Store) Live(now int64) ([]Agent, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// ClaimCheck reserves this hook's turn to ask the hub: it moves checked_at to
+// now unless a check happened within minGap seconds, and reports whether it
+// did. The conditional UPDATE makes it atomic, so of several post-tool hooks
+// in one minute exactly one makes the request. minGap 0 always wins.
+func (s *Store) ClaimCheck(name string, now, minGap int64) (bool, error) {
+	res, err := s.DB.Exec(`UPDATE agents SET checked_at = ? WHERE name = ? AND checked_at <= ?`, now, name, now-minGap)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// ClaimNotice advances notified_id (or stop_id when stop is true) to newest,
+// the hub's newest unread id, and reports whether this caller won the right
+// to announce it. Of two hooks racing on one arrival exactly one sees a row
+// change, and an id at or below the mark (an older message, or the same one
+// again) is never announced twice.
+func (s *Store) ClaimNotice(name string, newest int64, stop bool) (bool, error) {
+	col := "notified_id"
+	if stop {
+		col = "stop_id"
+	}
+	res, err := s.DB.Exec(`UPDATE agents SET `+col+` = ? WHERE name = ? AND `+col+` < ?`, newest, name, newest)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// MarkAnnounced is session-start's half of once-per-arrival: whatever it
+// reported is not announced again on the first prompt. The mark never moves
+// backwards.
+func (s *Store) MarkAnnounced(name string, newest int64) error {
+	_, err := s.DB.Exec(`UPDATE agents SET notified_id = max(notified_id, ?) WHERE name = ?`, newest, name)
+	return err
 }

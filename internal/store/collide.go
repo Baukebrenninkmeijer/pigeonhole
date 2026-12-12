@@ -236,22 +236,11 @@ func (s *Store) RecordHook(hook string, ms float64, now int64) error {
 // Sweep applies retention in one transaction. Nothing here can lose a
 // concurrent write the way the shell version's rewrite-and-rename could.
 //
-//   - mailboxes not joined for StaleAge are retired (never deleted, and the
-//     caller's own never), keeping their unread mail
-//   - archived mail is deleted ArchiveAge after archiving; unread mail never is
+//   - agents not joined for StaleAge are retired (never deleted, and the
+//     caller's own never)
 //   - edits, warnings, events, ended sessions and expired claims age out
-//
-// Before retention it picks up mail that an older, still-running session of
-// the shell version wrote into mail/ since the first import (see
-// importLegacyLate). That import is its own transaction and its failure does
-// not stop the retention; both errors are reported.
-func (s *Store) Sweep(me string, now int64) error {
-	lateErr := s.Tx(func(tx *sql.Tx) error {
-		_, err := importLegacyLate(tx, s.Dir, now)
-		return err
-	})
-	return errors.Join(lateErr, s.sweep(me, now))
-}
+//   - outbox rows the hub took (or refused) age out; queued ones never do
+func (s *Store) Sweep(me string, now int64) error { return s.sweep(me, now) }
 
 func (s *Store) sweep(me string, now int64) error {
 	return s.Tx(func(tx *sql.Tx) error {
@@ -260,7 +249,6 @@ func (s *Store) sweep(me string, now int64) error {
 			args []any
 		}{
 			{`UPDATE agents SET retired_at = ? WHERE retired_at IS NULL AND name != ? AND joined_at <= ?`, []any{now, me, now - StaleAge}},
-			{`DELETE FROM messages WHERE archived_at IS NOT NULL AND archived_at <= ?`, []any{now - ArchiveAge}},
 			{`DELETE FROM touched WHERE at < ?`, []any{now - TouchedAge}},
 			{`DELETE FROM warned WHERE at < ?`, []any{now - 2*Day}},
 			{`DELETE FROM events WHERE at < ?`, []any{now - EventAge}},
@@ -268,6 +256,8 @@ func (s *Store) sweep(me string, now int64) error {
 			{`DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ?`, []any{now - EventAge}},
 			{`DELETE FROM claims WHERE expires_at < ?`, []any{now - ClaimKeep}},
 			{`DELETE FROM hook_stats WHERE day < ?`, []any{now/Day - 90}},
+			{`DELETE FROM outbox WHERE (sent_at IS NOT NULL AND sent_at < ?) OR (failed_at IS NOT NULL AND failed_at < ?)`, []any{now - OutboxKeep, now - OutboxKeep}},
+			{`DELETE FROM leases WHERE expires_at < ?`, []any{now - Day}},
 		}
 		for _, st := range stmts {
 			if _, err := tx.Exec(st.q, st.args...); err != nil {

@@ -51,6 +51,7 @@ type fx struct {
 	root string
 	home string
 	env  []string
+	hub  *fakeHub
 }
 
 func newFx(t *testing.T) *fx {
@@ -71,8 +72,17 @@ func newFx(t *testing.T) *fx {
 	}
 	f.env = append(f.env, "HOME="+f.home, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+	f.hub = newFakeHub(t)
+	f.env = append(f.env, "PIGEONHOLE_HUB_URL="+f.hub.URL, "PIGEONHOLE_HUB_TOKEN="+hubToken)
 	return f
 }
+
+// unthrottle forgets the last hub check, so the next post-tool hook asks
+// again instead of waiting out its minute.
+func (f *fx) unthrottle() { f.exec(`UPDATE agents SET checked_at = 0`) }
+
+// offline points the binary at a port nothing listens on.
+var offline = []string{"PIGEONHOLE_HUB_URL=http://127.0.0.1:9"}
 
 func (f *fx) repo(name string) string {
 	f.t.Helper()
@@ -190,7 +200,7 @@ func is(t *testing.T, name, got, want string) {
 	}
 }
 
-func TestIdentityAndArchiveConfinement(t *testing.T) {
+func TestIdentityAndMail(t *testing.T) {
 	f := newFx(t)
 	a, b := f.repo("alpha"), f.repo("beta")
 	os.MkdirAll(filepath.Join(a, "docs"), 0o755)
@@ -200,38 +210,39 @@ func TestIdentityAndArchiveConfinement(t *testing.T) {
 	is(t, "whoami at repo root", f.out(a, "", "whoami"), "alpha-alpha")
 	is(t, "whoami in subdir", f.out(filepath.Join(a, "docs"), "", "whoami"), "alpha-alpha")
 
-	f.out(b, "hi", "send", "alpha-alpha")
-	msg := f.out(a, "", "check")
-	if msg == "" {
-		t.Fatal("send delivers: alpha has no unread mail")
+	id := f.out(b, "hi", "send", "alpha-alpha")
+	is(t, "send goes to the hub as the worktree", f.hub.sent()[0].From, "beta-beta")
+	is(t, "check lists the id", f.out(a, "", "check"), id)
+	if r := f.run(a, "", "archive", "../../etc/passwd.md"); r.code == 0 || !strings.Contains(r.err, "not a message id") {
+		t.Errorf("archive takes ids only: %+v", r)
+	}
+	if r := f.run(a, "", "send", "beta-beta"); r.code == 0 || !strings.Contains(r.err, "empty") {
+		t.Errorf("an empty message is refused before it is queued: %+v", r)
 	}
 
-	outside := filepath.Join(f.root, "outside.md")
-	os.WriteFile(outside, []byte("x"), 0o644)
-	if r := f.run(a, "", "archive", outside); r.code == 0 {
-		t.Error("archive must refuse a foreign path")
-	}
-	if _, err := os.Stat(outside); err != nil {
-		t.Error("outside.md was moved")
-	}
-	if r := f.run(a, "", "archive", "../../etc/passwd.md"); r.code == 0 || !strings.Contains(r.err, "..") {
-		t.Error("archive must refuse ..")
-	}
-
-	f.out(a, "y", "send", "beta-beta")
-	stolen := f.out(b, "", "check")
-	if r := f.run(a, "", "archive", stolen); r.code == 0 {
-		t.Error("archive must refuse a peer's mail")
-	}
-	is(t, "peer's message still there", f.out(b, "", "check"), stolen)
+	// Archive only ever touches your own receipts: the hub ignores the rest.
+	peer := f.out(a, "y", "send", "beta-beta")
+	f.out(a, "", "archive", peer)
+	is(t, "a peer's message stays unread", f.out(b, "", "check"), peer)
 	c := f.repo("gamma")
 	f.out(c, "", "join")
-	if r := f.run(c, "", "read", stolen); r.code == 0 {
-		t.Error("read must refuse mail you neither sent nor received")
+	if r := f.run(c, "", "read", peer); r.code == 0 || !strings.Contains(r.err, "not in your inbox") {
+		t.Errorf("read refuses mail that is not yours: %+v", r)
 	}
-	contains(t, "the sender may reread what it sent", f.out(a, "", "read", stolen), "to: beta-beta")
-	f.out(a, "", "archive", msg)
-	is(t, "archive accepts own mail", f.out(a, "", "check"), "")
+	contains(t, "read prints it", f.out(a, "", "read", id), "from: beta-beta")
+	is(t, "read does not archive", f.out(a, "", "check"), id)
+	f.out(a, "", "archive", id)
+	is(t, "archive marks it read", f.out(a, "", "check"), "")
+
+	// post fans out; ask is addressed.
+	f.out(c, "deploying at five", "post")
+	contains(t, "a room post reaches everyone else", f.out(a, "", "inbox"), "gamma-gamma")
+	if r := f.run(c, "x", "post", "random"); r.code == 0 || !strings.Contains(r.err, "only the room") {
+		t.Errorf("unknown room: %+v", r)
+	}
+	f.out(c, "can you review PROJ-812?", "ask", "alpha-alpha")
+	ms := f.hub.sent()
+	is(t, "ask kind", ms[len(ms)-1].Kind, "ask")
 }
 
 func TestLivenessHorizonsAndStatus(t *testing.T) {
@@ -240,19 +251,20 @@ func TestLivenessHorizonsAndStatus(t *testing.T) {
 	f.out(a, "", "join")
 	f.out(b, "", "join")
 
-	// Liveness is joined_at only: a sender cannot resurrect a stale mailbox.
+	// Liveness is joined_at only: a sender cannot resurrect a stale worktree.
 	f.exec(`UPDATE agents SET joined_at = 1577836800 WHERE name = 'beta-beta'`)
 	lacks(t, "stale peer hidden", f.out(a, "", "peers"), "beta-beta")
 	f.out(a, "z", "send", "beta-beta")
 	lacks(t, "send does not fake liveness", f.out(a, "", "peers"), "beta-beta")
 
-	// status is flattened to one safe line.
+	// status is flattened to one safe line, locally and on the hub.
 	f.out(a, "on \"auth\"\\stuff\nsecond line\n", "status")
 	db := f.db()
 	var st string
 	db.QueryRow(`SELECT status FROM agents WHERE name = 'alpha-alpha'`).Scan(&st)
 	db.Close()
 	is(t, "status is one safe line", st, "on authstuff")
+	f.hub.set(func(h *fakeHub) { is(t, "status posted to the hub", h.status["alpha-alpha"], "on authstuff") })
 	f.out(b, "", "join")
 	if !regexp.MustCompile(`(?m)^alpha-alpha: on authstuff$`).MatchString(f.out(b, "", "board")) {
 		t.Error("board shows peer status")
@@ -260,34 +272,28 @@ func TestLivenessHorizonsAndStatus(t *testing.T) {
 	is(t, "who is board", f.out(b, "", "who"), f.out(b, "", "board"))
 	f.out(a, "", "status", "argument", "form")
 	contains(t, "status from arguments", f.out(b, "", "board"), "alpha-alpha: argument form")
+	if r := f.runEnv(a, "", offline, "status", "offline"); r.code != 0 {
+		t.Errorf("status with the hub down still sets the local board: %+v", r)
+	}
 
-	// Two horizons: quiet for 5 days is off the roster, not retired, and
-	// still addressable.
+	// Two horizons: quiet for 5 days is off the roster, not retired.
 	f.exec(`INSERT INTO agents (name, joined_at) VALUES ('quiet-quiet', ?)`, time.Now().Unix()-5*86400)
-	lacks(t, "quiet mailbox off the roster", f.out(a, "", "peers"), "quiet-quiet")
+	lacks(t, "quiet worktree off the roster", f.out(a, "", "peers"), "quiet-quiet")
 	f.out(a, "", "sweep")
-	f.out(a, "q", "send", "quiet-quiet")
 
-	// Retention: old archived mail goes, unread never does, stale boxes retire.
 	old := time.Now().Unix() - 40*86400
 	f.exec(`UPDATE agents SET joined_at = ? WHERE name = 'beta-beta'`, old)
-	f.exec(`INSERT INTO messages (from_agent, to_agent, body, created_at) VALUES ('x', 'beta-beta', 'old unread', ?)`, old)
-	f.exec(`INSERT INTO messages (from_agent, to_agent, body, created_at, archived_at) VALUES ('x', 'alpha-alpha', 'old archived', ?, ?)`, old, old)
 	f.out(a, "", "sweep")
 	db = f.db()
-	var unread, archived, retired int
-	db.QueryRow(`SELECT count(*) FROM messages WHERE body = 'old unread'`).Scan(&unread)
-	db.QueryRow(`SELECT count(*) FROM messages WHERE body = 'old archived'`).Scan(&archived)
+	var retired, quiet int
 	db.QueryRow(`SELECT count(*) FROM agents WHERE name = 'beta-beta' AND retired_at IS NOT NULL`).Scan(&retired)
+	db.QueryRow(`SELECT count(*) FROM agents WHERE name = 'quiet-quiet' AND retired_at IS NOT NULL`).Scan(&quiet)
 	db.Close()
-	if unread != 1 || archived != 0 || retired != 1 {
-		t.Errorf("retention: unread kept=%d archived left=%d retired=%d", unread, archived, retired)
-	}
-	if r := f.run(a, "x", "send", "beta-beta"); r.code == 0 {
-		t.Error("a retired mailbox must not be addressable")
+	if retired != 1 || quiet != 0 {
+		t.Errorf("retention: stale retired=%d quiet retired=%d", retired, quiet)
 	}
 	f.out(b, "", "join")
-	contains(t, "rejoin brings retired mail back", f.out(b, "", "inbox"), "x")
+	contains(t, "rejoin puts it back on the roster", f.out(a, "", "peers"), "beta-beta")
 }
 
 func TestSessionStartRanking(t *testing.T) {
@@ -362,7 +368,7 @@ func TestMailNoticeAndStop(t *testing.T) {
 	f.out(b, "", "join")
 
 	is(t, "prompt hook silent with no mail", f.hook(a, "prompt", ""), "")
-	f.out(b, "secret body text", "send", "alpha-alpha")
+	f.out(b, "secret body text", "send", "alpha-alpha", "-s", "secret subject")
 	out := f.hook(a, "prompt", "{}")
 	m := validJSON(t, out)
 	if m["hookSpecificOutput"].(map[string]any)["hookEventName"] != "UserPromptSubmit" {
@@ -371,49 +377,46 @@ func TestMailNoticeAndStop(t *testing.T) {
 	contains(t, "prompt hook names count and sender", out, "1 unread message(s) from beta-beta")
 	lacks(t, "prompt hook hides message text", out, "secret")
 	is(t, "prompt hook says it once", f.hook(a, "prompt", "{}"), "")
-	f.out(b, "again", "send", "alpha-alpha") // same second: ids, not names, order it
+	f.out(b, "again", "send", "alpha-alpha")
 	contains(t, "prompt hook speaks again on a new arrival", f.hook(a, "prompt", "{}"), "2 unread")
 
 	f.exec(`UPDATE agents SET notified_id = 0 WHERE name = 'alpha-alpha'`)
-	f.hook(a, "session-start", "{}")
+	contains(t, "session start reports unread mail", f.hook(a, "session-start", "{}"), "2 unread message(s) from beta-beta")
 	is(t, "session start marks mail as announced", f.hook(a, "prompt", "{}"), "")
-	for _, id := range strings.Fields(f.out(a, "", "check")) {
-		f.out(a, "", "archive", id)
-	}
+	f.out(a, "", append([]string{"archive"}, strings.Fields(f.out(a, "", "check"))...)...)
 
 	f.out(b, "third", "send", "alpha-alpha")
+	f.unthrottle()
 	out = f.hook(a, "post-tool", `{"tool_name":"Bash"}`)
 	contains(t, "tool-call notice uses its own event name", out, `"hookEventName":"PostToolUse"`)
 	is(t, "prompt notice does not repeat a tool-call notice", f.hook(a, "prompt", "{}"), "")
-	f.out(b, "fixing the auth tests", "status")
-	f.out(b, "fourth", "send", "alpha-alpha")
-	contains(t, "notice carries the sender's status", f.hook(a, "prompt", "{}"), "beta-beta (working on: fixing the auth tests)")
 
 	// Stop: once per arrival, never under the loop guard.
 	out = f.hook(a, "stop", `{"stop_hook_active":false}`)
 	if validJSON(t, out)["decision"] != "block" {
 		t.Errorf("stop blocks with unread mail: %s", out)
 	}
-	lacks(t, "stop hides message text", out, "fourth")
+	lacks(t, "stop hides message text", out, "third")
 	is(t, "stop blocks once per arrival", f.hook(a, "stop", `{"stop_hook_active":false}`), "")
-	f.out(b, "fifth", "send", "alpha-alpha")
+	f.out(b, "fourth", "send", "alpha-alpha")
 	is(t, "stop never blocks under the loop guard", f.hook(a, "stop", `{"stop_hook_active":true}`), "")
-	for _, id := range strings.Fields(f.out(a, "", "check")) {
-		f.out(a, "", "archive", id)
-	}
+	f.out(a, "", append([]string{"archive"}, strings.Fields(f.out(a, "", "check"))...)...)
 	is(t, "stop lets an empty inbox finish", f.hook(a, "stop", "{}"), "")
 
 	// Archiving the newest while an older one stays unread is not an arrival.
 	f.out(b, "older", "send", "alpha-alpha")
 	f.out(b, "newer", "send", "alpha-alpha")
+	f.unthrottle()
 	is(t, "notice stays silent for a subagent", f.hook(a, "post-tool", `{"agent_id":"sub1"}`), "")
 	contains(t, "notice fires after a subagent was skipped", f.hook(a, "post-tool", "{}"), "2 unread")
 	contains(t, "stop blocks on the pair", f.hook(a, "stop", "{}"), `"decision":"block"`)
 	ids := strings.Fields(f.out(a, "", "check"))
 	f.out(a, "", "archive", ids[len(ids)-1])
+	f.unthrottle()
 	is(t, "notice silent after archiving the newest", f.hook(a, "post-tool", "{}"), "")
 	is(t, "stop silent after archiving the newest", f.hook(a, "stop", "{}"), "")
 	f.out(b, "newest", "send", "alpha-alpha")
+	f.unthrottle()
 	contains(t, "notice fires for a genuinely newer message", f.hook(a, "post-tool", "{}"), "2 unread")
 
 	// Malformed or missing input never fails a hook.
@@ -424,42 +427,311 @@ func TestMailNoticeAndStop(t *testing.T) {
 	}
 }
 
+// The post-tool hook asks the hub at most once a minute per worktree; the
+// prompt and stop hooks always ask.
+func TestPostToolRateLimit(t *testing.T) {
+	f := newFx(t)
+	a, b := f.repo("alpha"), f.repo("beta")
+	f.out(a, "", "join")
+	f.out(b, "", "join")
+	before := f.hub.count("/hub/api/unread")
+	for i := 0; i < 5; i++ {
+		f.hook(a, "post-tool", "{}")
+	}
+	if n := f.hub.count("/hub/api/unread") - before; n != 1 {
+		t.Fatalf("%d hub checks in five tool calls, want 1", n)
+	}
+	f.out(b, "hello", "send", "alpha-alpha")
+	is(t, "within the minute mail waits", f.hook(a, "post-tool", "{}"), "")
+	f.exec(`UPDATE agents SET checked_at = checked_at - 61`)
+	contains(t, "a minute later it is announced", f.hook(a, "post-tool", "{}"), "1 unread")
+	before = f.hub.count("/hub/api/unread")
+	f.hook(a, "prompt", "{}")
+	f.hook(a, "stop", `{"stop_hook_active":true}`) // the guard short-circuits before any request
+	f.hook(a, "stop", "{}")
+	if n := f.hub.count("/hub/api/unread") - before; n != 2 {
+		t.Errorf("prompt and stop asked %d times, want 2", n)
+	}
+}
+
+// A slow or dead hub costs a hook at most about a second and never a
+// word of output.
+func TestHooksSilentWhenHubSlowOrDown(t *testing.T) {
+	f := newFx(t)
+	a, b := f.repo("alpha"), f.repo("beta")
+	f.out(a, "", "join")
+	f.out(b, "", "join")
+	f.out(b, "hello", "send", "alpha-alpha")
+	f.hub.set(func(h *fakeHub) { h.delay = 3 * time.Second })
+	for _, ev := range []string{"prompt", "stop", "post-tool"} {
+		f.unthrottle()
+		start := time.Now()
+		r := f.run(a, "{}", "hook", ev)
+		if d := time.Since(start); d > 2500*time.Millisecond {
+			t.Errorf("hook %s took %s with a slow hub", ev, d)
+		}
+		if r.code != 0 || r.out != "" || r.err != "" {
+			t.Errorf("hook %s with a slow hub: %+v", ev, r)
+		}
+	}
+	f.hub.set(func(h *fakeHub) { h.delay, h.down = 0, true })
+	for _, ev := range []string{"session-start", "prompt", "stop"} {
+		r := f.run(a, "{}", "hook", ev)
+		if r.code != 0 || r.err != "" || strings.Contains(r.out, "unread") {
+			t.Errorf("hook %s with the hub down: %+v", ev, r)
+		}
+	}
+	r := f.runEnv(a, "{}", offline, "hook", "prompt")
+	if r.code != 0 || r.out != "" || r.err != "" {
+		t.Errorf("hook with nothing listening: %+v", r)
+	}
+	f.hub.set(func(h *fakeHub) { h.down = false })
+	contains(t, "announced once the hub is back", f.hook(a, "prompt", "{}"), "1 unread")
+}
+
+// Without a hub token the session is told once how to fix it, and nothing
+// else changes: the board, collisions and the other hooks still work.
+func TestHubNotConfigured(t *testing.T) {
+	f := newFx(t)
+	a := f.repo("alpha")
+	none := []string{"PIGEONHOLE_HUB_URL=", "PIGEONHOLE_HUB_TOKEN="}
+	r := f.runEnv(a, "{}", none, "hook", "session-start")
+	if r.code != 0 || validJSON(t, r.out)["systemMessage"] != "pigeonhole: hub not configured, run pigeonhole hub login" {
+		t.Errorf("session-start without a hub: %+v", r)
+	}
+	for _, ev := range []string{"prompt", "post-tool", "stop"} {
+		if r := f.runEnv(a, "{}", none, "hook", ev); r.code != 0 || r.out != "" || r.err != "" {
+			t.Errorf("hook %s without a hub: %+v", ev, r)
+		}
+	}
+	r = f.runEnv(a, "x", none, "send", "beta-beta")
+	if r.code == 0 || !strings.Contains(r.err, "hub login") {
+		t.Errorf("send without a hub: %+v", r)
+	}
+	if r := f.runEnv(a, "", none, "hub", "status"); r.code == 0 || !strings.Contains(r.out, "MISSING") {
+		t.Errorf("hub status without a hub: %+v", r)
+	}
+	if r := f.runEnv(a, "", none, "board"); r.code != 0 {
+		t.Errorf("the board works without a hub: %+v", r)
+	}
+}
+
+func TestHubLoginAndStatus(t *testing.T) {
+	f := newFx(t)
+	a := f.repo("alpha")
+	f.out(a, "", "join")
+	none := []string{"PIGEONHOLE_HUB_URL=", "PIGEONHOLE_HUB_TOKEN="}
+	if r := f.runEnv(a, "", none, "hub", "login", "ftp://x", "t"); r.code == 0 {
+		t.Error("login refuses a non-http URL")
+	}
+	r := f.runEnv(a, hubToken+"\n", none, "hub", "login", f.hub.URL)
+	if r.code != 0 {
+		t.Fatalf("login with the token on stdin: %+v", r)
+	}
+	lacks(t, "login never prints the token", r.out+r.err, hubToken)
+	env := filepath.Join(f.home, ".pigeonhole", "hub.env")
+	fi, err := os.Stat(env)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("hub.env mode: %v %v", fi, err)
+	}
+	r = f.runEnv(a, "", none, "hub", "status")
+	if r.code != 0 {
+		t.Fatalf("hub status after login: %+v", r)
+	}
+	contains(t, "status shows the URL", r.out, f.hub.URL)
+	contains(t, "status says where the token came from", r.out, "set (from")
+	contains(t, "status checks the hub", r.out, "ok in")
+	lacks(t, "status never prints the token", r.out+r.err, hubToken)
+	f.out(a, "x", "send", "beta-beta") // the file is enough to send
+
+	// The environment overrides the file, one variable at a time.
+	r = f.runEnv(a, "", []string{"PIGEONHOLE_HUB_URL=", "PIGEONHOLE_HUB_TOKEN=wrong"}, "hub", "status")
+	if r.code == 0 || !strings.Contains(r.out, "PIGEONHOLE_HUB_TOKEN") {
+		t.Errorf("an env token overrides the file: %+v", r)
+	}
+	r = f.runEnv(a, "", []string{"PIGEONHOLE_HUB_TOKEN="}, "hub", "login", f.hub.URL, "second-token")
+	if r.code != 0 || !strings.Contains(r.out, "overrides the file") {
+		t.Errorf("login warns when the environment overrides it: %+v", r)
+	}
+	contains(t, "hub agents lists the hub's agents", f.out(a, "", "hub", "agents"), "alpha-alpha")
+}
+
+// A rejected token is an error the user sees, never a silent queue.
+func TestHubAuthErrors(t *testing.T) {
+	f := newFx(t)
+	a := f.repo("alpha")
+	f.out(a, "", "join")
+	bad := []string{"PIGEONHOLE_HUB_TOKEN=wrong"}
+	r := f.runEnv(a, "hello", bad, "send", "beta-beta")
+	if r.code == 0 || !strings.Contains(r.err, "401") || !strings.Contains(r.err, "hub login") {
+		t.Errorf("send with a bad token: %+v", r)
+	}
+	if r := f.runEnv(a, "", bad, "check"); r.code == 0 || !strings.Contains(r.err, "401") {
+		t.Errorf("check with a bad token: %+v", r)
+	}
+	db := f.db()
+	var n int
+	db.QueryRow(`SELECT count(*) FROM outbox`).Scan(&n)
+	db.Close()
+	if n != 0 {
+		t.Errorf("%d rows left in the outbox after a refused token", n)
+	}
+	if len(f.hub.sent()) != 0 {
+		t.Error("nothing reaches the hub with a bad token")
+	}
+	if r := f.runEnv(a, "{}", bad, "hook", "prompt"); r.code != 0 || r.out != "" || r.err != "" {
+		t.Errorf("hooks stay silent on a bad token: %+v", r)
+	}
+}
+
+// Offline, send and reply queue; the next successful call delivers them,
+// oldest first, once.
+func TestOutboxQueueAndFlush(t *testing.T) {
+	f := newFx(t)
+	a, b := f.repo("alpha"), f.repo("beta")
+	f.out(a, "", "join")
+	f.out(b, "", "join")
+	q := f.out(b, "question", "send", "alpha-alpha")
+	for i, text := range []string{"one", "two", "three"} {
+		r := f.runEnv(a, text, offline, "send", "beta-beta")
+		if r.code != 0 || strings.TrimSpace(r.out) != "queued (hub unreachable)" {
+			t.Fatalf("send %d offline: %+v", i, r)
+		}
+	}
+	if r := f.runEnv(a, "answer", offline, "reply", q); strings.TrimSpace(r.out) != "queued (hub unreachable)" {
+		t.Fatalf("reply offline: %+v", r)
+	}
+	f.hub.set(func(h *fakeHub) { h.down = true })
+	if r := f.run(a, "four", "send", "beta-beta"); strings.TrimSpace(r.out) != "queued (hub unreachable)" {
+		t.Fatalf("a 503 queues too: %+v", r)
+	}
+	contains(t, "hub status counts the queue", f.run(a, "", "hub", "status").out, "5 queued")
+	f.hub.set(func(h *fakeHub) { h.down = false })
+	before := len(f.hub.sent())
+	r := f.run(b, "", "check")
+	if r.code != 0 {
+		t.Fatalf("check: %+v", r)
+	}
+	// The outbox is per machine, not per worktree: beta's call flushes it.
+	contains(t, "a later call delivers the queue", r.err, "delivered 5 queued message(s)")
+	got := f.hub.sent()[before:]
+	var texts []string
+	for _, m := range got {
+		texts = append(texts, m.Text)
+		if m.From != "alpha-alpha" {
+			t.Errorf("queued message sent as %q", m.From)
+		}
+	}
+	is(t, "oldest first, once", strings.Join(texts, ","), "one,two,three,answer,four")
+	if got[3].Kind != "reply" || fmt.Sprint(got[3].ParentID) != q {
+		t.Errorf("the queued reply keeps its parent: %+v", got[3])
+	}
+	f.out(b, "", "check")
+	if len(f.hub.sent()) != before+5 {
+		t.Error("a second call sent the queue again")
+	}
+	db := f.db()
+	var unsent int
+	db.QueryRow(`SELECT count(*) FROM outbox WHERE sent_id IS NULL`).Scan(&unsent)
+	db.Close()
+	if unsent != 0 {
+		t.Errorf("%d rows without a hub id", unsent)
+	}
+}
+
+// Twenty processes send while the hub is unreachable, then twenty more
+// processes all call it at once: every message arrives exactly once, in
+// the order it was queued.
+func TestOfflineConcurrentSendsFlushOnce(t *testing.T) {
+	f := newFx(t)
+	a := f.repo("alpha")
+	f.out(a, "", "join")
+	const n = 20
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			r := f.runEnv(a, fmt.Sprintf("m%02d", i), offline, "send", "beta-beta")
+			if r.code != 0 || !strings.HasPrefix(strings.TrimSpace(r.out), "queued") {
+				t.Errorf("offline send %d: %+v", i, r)
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if r := f.run(a, "", "check"); r.code != 0 {
+				t.Errorf("check: %+v", r)
+			}
+		}()
+	}
+	wg.Wait()
+	got := f.hub.sent()
+	if len(got) != n {
+		t.Fatalf("%d messages reached the hub, want %d", len(got), n)
+	}
+	seen := map[string]bool{}
+	for _, m := range got {
+		if seen[m.Text] || seen[m.ClientID] {
+			t.Fatalf("duplicate: %+v", m)
+		}
+		seen[m.Text], seen[m.ClientID] = true, true
+	}
+	db := f.db()
+	rows, err := db.Query(`SELECT client_id FROM outbox ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for rows.Next() {
+		var c string
+		rows.Scan(&c)
+		order = append(order, c)
+	}
+	rows.Close()
+	for i, m := range got {
+		if m.ClientID != order[i] {
+			t.Fatalf("message %d sent out of queue order", i)
+		}
+	}
+}
+
 func TestReplyThreadSearch(t *testing.T) {
 	f := newFx(t)
 	a, b := f.repo("alpha"), f.repo("beta")
 	f.out(a, "", "join")
 	f.out(b, "", "join")
 	q := f.out(b, "question about the token rename", "send", "alpha-alpha", "-s", "token rename")
-	contains(t, "inbox lists sender and subject", f.out(a, "", "inbox"), "beta-beta")
-	contains(t, "inbox lists subject", f.out(a, "", "inbox"), "token rename")
+	inbox := f.out(a, "", "inbox")
+	contains(t, "inbox lists the sender", inbox, "beta-beta")
+	contains(t, "inbox lists the subject", inbox, "token rename")
 	read := f.out(a, "", "read", q)
 	contains(t, "read prints the body", read, "question about the token rename")
 	contains(t, "read prints frontmatter", read, "from: beta-beta")
 	reply := f.out(a, "answer", "reply", q)
 	is(t, "reply reaches the sender", f.out(b, "", "check"), reply)
-	contains(t, "reply keeps the subject", f.out(b, "", "read", reply), "subject: Re: token rename")
+	is(t, "replying archives the question", f.out(a, "", "check"), "")
 	th := f.out(b, "", "thread", reply)
-	if strings.Index(th, "question about") > strings.Index(th, "answer") || !strings.Contains(th, "in-reply-to: "+q) {
-		t.Errorf("thread shows the conversation in order:\n%s", th)
+	contains(t, "thread shows the reply", th, "in-reply-to: "+q)
+	if r := f.run(b, "", "reply", reply); r.code == 0 {
+		t.Error("an empty reply is refused")
 	}
-	f.out(a, "", "archive", q)
-	contains(t, "search finds archived mail", f.out(a, "", "search", "toke"), "archived")
+	if r := f.run(b, "self", "reply", q); r.code == 0 || !strings.Contains(r.err, "your own") {
+		t.Errorf("the hub's refusal reaches the user: %+v", r)
+	}
+	contains(t, "search finds archived mail", f.out(a, "", "search", "TOKEN", "rename"), q)
 	is(t, "search is your own mail only", f.out(f.repo("gamma"), "", "search", "token"), "")
 	if r := f.run(a, "", "search"); r.code == 0 {
 		t.Error("search needs text")
 	}
-	// read with no ids prints all unread and marks them read.
 	f.out(b, "one", "send", "alpha-alpha")
 	f.out(b, "two", "send", "alpha-alpha")
 	all := f.out(a, "", "read")
 	if !strings.Contains(all, "one") || !strings.Contains(all, "two") {
-		t.Errorf("read with no ids: %s", all)
-	}
-	if strings.Contains(f.out(a, "", "inbox"), "*") {
-		t.Error("read marks messages as opened")
-	}
-	if r := f.run(a, "", "send", "nobody-here"); r.code == 0 || !strings.Contains(r.err, "no mailbox") {
-		t.Error("send to an unknown name fails loudly")
+		t.Errorf("read with no ids prints all unread: %s", all)
 	}
 }
 
@@ -587,7 +859,6 @@ func TestSessionsEndAndHooksJSON(t *testing.T) {
 	f.hook(wt, "session-start", `{}`)
 	f.hook(wt, "session-end", `{}`)
 	lacks(t, "ended session leaves the roster", f.out(a, "", "peers"), "alpha-wt")
-	f.out(a, "late", "send", "alpha-wt")
 
 	// Every command in hooks.json runs and exits 0, through the fast path
 	// (bin/.build/pigeonhole) and through the launcher fallback.
@@ -680,36 +951,39 @@ func TestStatsDashboardDoctor(t *testing.T) {
 	os.MkdirAll(filepath.Join(a, "src"), 0o755)
 	os.MkdirAll(filepath.Join(wt, "src"), 0o755)
 	f.hook(a, "session-start", `{"session_id":"x"}`)
-	for i := 0; i < 2; i++ {
-		f.out(b, "ping", "send", "alpha-alpha")
-		f.hook(a, "stop", "{}")
-		for _, id := range strings.Fields(f.out(a, "", "check")) {
-			f.out(a, "", "archive", id)
-		}
-	}
 	f.hook(wt, "post-tool", fmt.Sprintf(`{"tool_name":"Write","tool_input":{"file_path":%q}}`, filepath.Join(wt, "src", "x.go")))
 	f.hook(a, "pre-tool", fmt.Sprintf(`{"tool_name":"Write","tool_input":{"file_path":%q}}`, filepath.Join(a, "src", "x.go")))
 	f.out(a, "heads up", "send", "alpha-wt")
 
 	st := f.out(a, "", "stats")
-	contains(t, "stats counts stop blocks", st, "stops blocked     2")
-	contains(t, "stats reports time to read", st, "time to read      median")
+	contains(t, "stats has hub mail", st, "mail (hub "+f.hub.URL)
+	contains(t, "stats has the funnel", st, "delivery funnel")
+	contains(t, "stats lists hub agents", st, "hermes")
 	contains(t, "stats counts collision warnings", st, "collision warns   1")
 	contains(t, "stats counts coordination", st, "warns answered    1")
-	contains(t, "stats has the funnel", st, "delivery funnel")
 	contains(t, "stats has hook health", st, "post-tool")
+	f.hub.set(func(h *fakeHub) { h.down = true })
+	st = f.out(a, "", "stats")
+	contains(t, "stats marks mail unavailable", st, "mail              unavailable")
+	contains(t, "local numbers stay", st, "collision warns   1")
+	f.hub.set(func(h *fakeHub) { h.down = false })
 
 	page := f.out(a, "", "dashboard")
 	html, err := os.ReadFile(page)
 	if err != nil || !bytes.Contains(html, []byte("</html>")) {
 		t.Fatal("dashboard writes a page")
 	}
-	contains(t, "dashboard lists agents", string(html), "alpha-wt")
+	contains(t, "dashboard lists worktrees", string(html), "alpha-wt")
+	contains(t, "dashboard lists hub agents", string(html), "Agents on the hub")
 	lacks(t, "dashboard has no scripts", string(html), "<script")
 	lacks(t, "dashboard has no bodies", string(html), "heads up")
+	f.hub.set(func(h *fakeHub) { h.down = true })
+	html, _ = os.ReadFile(f.out(a, "", "dashboard"))
+	contains(t, "dashboard marks mail unavailable", string(html), "Mail numbers are unavailable")
+	f.hub.set(func(h *fakeHub) { h.down = false })
 
 	// Old events are trimmed by sweep; recent ones stay.
-	f.exec(`INSERT INTO events (at, event, agent, arg) VALUES (1, 'send', 'old', 'x/y')`)
+	f.exec(`INSERT INTO events (at, event, agent, arg) VALUES (1, 'send', 'old', 'x/')`)
 	f.out(a, "", "sweep")
 	db := f.db()
 	var old, recent int
@@ -725,6 +999,12 @@ func TestStatsDashboardDoctor(t *testing.T) {
 		t.Errorf("doctor identifies you:\n%s", d.out)
 	}
 	contains(t, "doctor reports WAL", d.out, "journal wal")
+	contains(t, "doctor checks the hub", d.out, f.hub.URL+" ok")
+	contains(t, "doctor shows the outbox", d.out, "0 queued")
+	d = f.runEnv(a, "", offline, "doctor")
+	if d.code == 0 || !strings.Contains(d.out, "UNREACHABLE") {
+		t.Errorf("doctor flags an unreachable hub: %+v", d)
+	}
 	os.Remove(filepath.Join(f.home, ".pigeonhole", "bin", "pigeonhole"))
 	d = f.run(a, "", "doctor")
 	contains(t, "doctor flags a broken symlink", d.out, "MISSING")
@@ -732,7 +1012,7 @@ func TestStatsDashboardDoctor(t *testing.T) {
 		t.Error("doctor exits nonzero on problems")
 	}
 	g := newFx(t)
-	d = g.run(g.repo("fresh"), "", "doctor")
+	g.run(g.repo("fresh"), "", "doctor")
 	if _, err := os.Stat(filepath.Join(g.home, ".pigeonhole", "pigeonhole.db")); err == nil {
 		t.Error("doctor must not create the database")
 	}
@@ -749,33 +1029,34 @@ func TestMigrationThroughBinary(t *testing.T) {
 	os.WriteFile(filepath.Join(box, name), []byte("---\nfrom: beta-beta\nat: 2026-12-01T10:00:00Z\n---\n\nlegacy hello\n"), 0o644)
 	os.MkdirAll(filepath.Join(f.home, ".pigeonhole", "mail", "beta-beta"), 0o755)
 
-	r := f.run(a, "", "check")
-	if r.code != 0 || strings.TrimSpace(r.out) == "" {
-		t.Fatalf("check after migration: %+v", r)
+	r := f.run(a, "", "board")
+	if r.code != 0 {
+		t.Fatalf("board after migration: %+v", r)
 	}
-	contains(t, "migration announces itself once", r.err, "imported the old mail store")
-	lacks(t, "no second import", f.run(a, "", "check").err, "imported")
-	contains(t, "migrated body", f.out(a, "", "read"), "legacy hello")
-	// A path from before the upgrade still archives.
-	f.out(a, "", "archive", filepath.Join(box, name))
-	is(t, "legacy path archived", f.out(a, "", "check"), "")
+	contains(t, "migration announces itself once", r.err, "imported the old board")
+	db := f.db()
+	var st string
+	db.QueryRow(`SELECT status FROM agents WHERE name = 'alpha-alpha'`).Scan(&st)
+	db.Close()
+	is(t, "the status line came along", st, "old status")
+	lacks(t, "no second import", f.run(a, "", "board").err, "imported")
+	is(t, "old local mail is not imported", f.out(a, "", "check"), "")
 	if _, err := os.Stat(filepath.Join(box, name)); err != nil {
 		t.Error("old file must be kept for rollback")
 	}
 	contains(t, "doctor reports the migration", f.run(a, "", "doctor").out, "kept for rollback")
 }
 
-// Twenty processes at once, each sending and announcing: no message lost,
-// and every arrival announced at most once across all of them.
+// Twenty processes send while twenty more run the prompt hook: no message
+// lost or duplicated, and every arrival announced at most once.
 func TestConcurrentProcesses(t *testing.T) {
 	f := newFx(t)
 	inbox := f.repo("inbox")
 	f.out(inbox, "", "join")
-	const n, each = 20, 5
+	const n, each = 20, 3
 	senders := make([]string, n)
 	for i := range senders {
 		senders[i] = f.repo(fmt.Sprintf("s%02d", i))
-		f.out(senders[i], "", "join")
 	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -794,8 +1075,8 @@ func TestConcurrentProcesses(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for k := 0; k < each; k++ {
-				r := f.run(inbox, `{"session_id":"c"}`, "hook", "post-tool")
-				if m := re.FindStringSubmatch(r.out); m != nil {
+				r := f.run(inbox, `{"session_id":"c"}`, "hook", "prompt")
+				if re.MatchString(r.out) {
 					mu.Lock()
 					announced++
 					mu.Unlock()
@@ -805,30 +1086,12 @@ func TestConcurrentProcesses(t *testing.T) {
 	}
 	wg.Wait()
 	ids := strings.Fields(f.out(inbox, "", "check"))
-	if len(ids) != n*each {
-		t.Fatalf("lost messages: %d of %d", len(ids), n*each)
+	if len(ids) != n*each || len(f.hub.sent()) != n*each {
+		t.Fatalf("lost or duplicated messages: %d unread, %d sent, want %d", len(ids), len(f.hub.sent()), n*each)
 	}
-	seen := map[string]bool{}
-	for _, id := range ids {
-		if seen[id] {
-			t.Fatalf("duplicate id %s", id)
-		}
-		seen[id] = true
-	}
-	db := f.db()
-	var notices, maxID, mark int
-	db.QueryRow(`SELECT count(*) FROM events WHERE event = 'notify'`).Scan(&notices)
-	db.QueryRow(`SELECT max(id) FROM messages`).Scan(&maxID)
-	db.QueryRow(`SELECT notified_id FROM agents WHERE name = 'inbox-inbox'`).Scan(&mark)
-	db.Close()
-	if notices != announced {
-		t.Errorf("%d notices printed but %d logged", announced, notices)
-	}
-	// Every notice advanced the mark, so there can be at most one per message.
 	if announced > n*each {
 		t.Errorf("%d notices for %d messages", announced, n*each)
 	}
-	// One more call catches anything that arrived after the last notice; then silence.
-	f.hook(inbox, "post-tool", "{}")
-	is(t, "nothing left to announce", f.hook(inbox, "post-tool", "{}"), "")
+	f.hook(inbox, "prompt", "{}")
+	is(t, "nothing left to announce", f.hook(inbox, "prompt", "{}"), "")
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Baukebrenninkmeijer/pigeonhole/internal/hub"
 	"github.com/Baukebrenninkmeijer/pigeonhole/internal/store"
 )
 
@@ -77,58 +78,8 @@ func seedSynthetic(t *testing.T, s *store.Store, now int64) {
 			must(t, s.Join(a.name, "", "", "", now-int64(rng.Intn(10*3600))))
 		}
 	}
-	channels := []string{"post-tool", "post-tool", "post-tool", "prompt", "session-start"}
-	subjects := []string{"auth token rename", "schema change in orders", "handing off the migration", "claiming shared/auth.py", "CI is red on main", ""}
 	for d := 0; d < 30; d++ {
 		base := now - int64(29-d)*day
-		wday := time.Unix(base, 0).Weekday()
-		count := 3 + rng.Intn(6)
-		if wday == time.Saturday || wday == time.Sunday {
-			count = rng.Intn(3)
-		}
-		for k := 0; k < count; k++ {
-			from := agents[rng.Intn(len(agents))]
-			to := agents[rng.Intn(len(agents))]
-			if from.name == to.name || from.gone {
-				continue
-			}
-			at := base - int64(9+rng.Intn(9))*3600 + int64(rng.Intn(3600))
-			if at > now {
-				continue
-			}
-			id, err := s.Send(from.name, to.name, subjects[rng.Intn(len(subjects))], "synthetic body", 0, at, sid(from.name, 0))
-			must(t, err)
-			if to.gone && d > 22 {
-				continue // left unread: the recipient is gone
-			}
-			ch := channels[rng.Intn(len(channels))]
-			noticed := at + int64(30+rng.Intn(600))
-			ss := sid(to.name, 0)
-			if noticed > now {
-				continue
-			}
-			s.DB.Exec(`UPDATE messages SET noticed_at = ?, noticed_via = ?, noticed_session = ? WHERE id = ?`, noticed, ch, ss, id)
-			must(t, s.Log("notify", to.name, ss, 0, ch, noticed))
-			lat := int64(math.Exp(rng.NormFloat64()*1.3 + 6.6)) // median about 12 minutes
-			if rng.Intn(8) == 0 {
-				// The noticing session never acted; another one read it hours later.
-				ss = sid(to.name, 1)
-				lat = int64(2+rng.Intn(5)) * 3600
-			}
-			read := noticed + lat
-			if read > now {
-				continue
-			}
-			must(t, s.MarkRead(id, to.name, ss, read))
-			must(t, s.Archive(id, to.name, ss, read+int64(rng.Intn(300))))
-			if rng.Intn(3) == 0 {
-				r := read + int64(60+rng.Intn(1800))
-				if r < now {
-					_, err := s.Send(to.name, from.name, "", "synthetic reply", id, r, ss)
-					must(t, err)
-				}
-			}
-		}
 		for k := 0; k < 15+rng.Intn(40); k++ {
 			a := agents[rng.Intn(len(agents))]
 			at := base - int64(rng.Intn(10*3600))
@@ -141,12 +92,12 @@ func seedSynthetic(t *testing.T, s *store.Store, now int64) {
 			at := base - int64(rng.Intn(8*3600))
 			must(t, s.Log("warn", a.name, "", 0, b.name, at))
 			if rng.Intn(2) == 0 {
-				id, err := s.Send(a.name, b.name, "", "synthetic heads-up", 0, at+120, "")
-				must(t, err)
-				if r := at + 120 + int64(300+rng.Intn(3000)); r < now && !b.gone {
-					must(t, s.Archive(id, b.name, sid(b.name, 0), r))
-				}
+				must(t, s.Log("send", a.name, "", 0, b.name+"/", at+120))
 			}
+		}
+		for k := 0; k < 2+rng.Intn(6); k++ {
+			a := agents[rng.Intn(len(agents))]
+			must(t, s.Log("send", a.name, "", 0, "hermes/", base-int64(9+rng.Intn(9))*3600))
 		}
 		must(t, s.Log("status", agents[rng.Intn(len(agents))].name, "", 0, "", base-int64(rng.Intn(9*3600))))
 	}
@@ -173,43 +124,118 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// TestDashboardSynthetic renders a month of synthetic data. Set
-// PIGEONHOLE_DASHBOARD_OUT to a file path to keep the page, which is how the
-// screenshots in the docs are made.
-func TestDashboardSynthetic(t *testing.T) {
-	home := t.TempDir()
-	s, err := store.Open(home)
+// syntheticHub is a hub stats payload with made-up agents and numbers, in
+// the exact shape GET /hub/api/stats returns.
+func syntheticHub(now int64) *hub.Stats {
+	rng := rand.New(rand.NewSource(7))
+	h := &hub.Stats{Days: 14, Now: now}
+	day := int64(store.Day)
+	sent, read := 0, 0
+	for d := 0; d < 14; d++ {
+		t := time.Unix(now-int64(13-d)*day, 0)
+		n := 6 + rng.Intn(14)
+		if wd := t.Weekday(); wd == time.Saturday || wd == time.Sunday {
+			n = rng.Intn(5)
+		}
+		r := max(0, n-rng.Intn(4))
+		sent, read = sent+n, read+r
+		h.Daily = append(h.Daily, struct {
+			Day  string `json:"day"`
+			Sent int    `json:"sent"`
+			Read int    `json:"read"`
+		}{t.Format("2006-01-02"), n, r})
+	}
+	ptr := func(v int64) *int64 { return &v }
+	str := func(v string) *string { return &v }
+	rate := func(v float64) *float64 { return &v }
+	h.KPIs.Messages, h.KPIs.OpenAsks, h.KPIs.Unread = sent, 3, 7
+	h.KPIs.MedianReadS, h.KPIs.ActiveAgents, h.KPIs.Agents, h.KPIs.FailedDeliveries = ptr(14*60), 7, 9, 1
+	h.Funnel.Sent, h.Funnel.Delivered, h.Funnel.Read, h.Funnel.Replied = sent+12, sent+5, read, read/3
+	h.Aging = map[string]int{"<1h": 3, "1-6h": 2, "6-24h": 1, "1-3d": 0, ">3d": 1}
+	h.Deliveries = map[string]hub.Delivery{"hermes": {Configured: true, OK: 41, Pending: 1, Failed: 1}, "discord": {Configured: true, OK: sent}}
+	for _, a := range []struct {
+		name, client, status string
+		sent, recv, unread   int
+		seen                 int64
+		rate                 float64
+		ttr                  int64
+	}{
+		{"hermes", "hermes", "checking disk usage on the build host", 38, 44, 1, 120, 0.97, 95},
+		{"api-dubai", "claude-code", "PROJ-812: reworking auth in shared/auth.py", 21, 17, 2, 600, 0.88, 11 * 60},
+		{"grokbot", "grokbot", "", 12, 9, 0, 3 * 3600, 1, 40 * 60},
+		{"web-osaka", "claude-code", "PROJ-790: dark mode tokens", 9, 14, 0, 1800, 1, 7 * 60},
+		{"codex", "codex", "", 6, 8, 1, 5 * 3600, 0.75, 2 * 3600},
+		{"billing-accra-v2", "claude-code", "bumping the payments SDK to 4.2", 7, 6, 0, 2 * 3600, 1, 22 * 60},
+		{"docs-lima", "claude-code", "rewriting the quickstart", 3, 5, 0, 9 * 3600, 1, 35 * 60},
+		{"infra-tallinn", "claude-code", "", 4, 2, 0, 20 * 3600, 1, 4 * 60},
+		{"ml-nairobi", "claude-code", "", 2, 4, 3, 4 * day, 0.25, 6 * 3600},
+	} {
+		h.Agents = append(h.Agents, hub.StatsAgent{Name: a.name, Client: str(a.client), Status: str(a.status), LastSeen: ptr(now - a.seen),
+			Sent: a.sent, Received: a.recv, Read: int(float64(a.recv) * a.rate), ReadRate: rate(a.rate), MedianReadS: ptr(a.ttr), Unread: a.unread})
+	}
+	return h
+}
+
+func synthetic(t *testing.T) (*fullReport, int64) {
+	t.Helper()
+	s, err := store.Open(t.TempDir())
 	must(t, err)
-	defer s.Close()
+	t.Cleanup(func() { s.Close() })
 	now := time.Date(2026, 12, 11, 16, 20, 0, 0, time.Local).Unix()
 	seedSynthetic(t, s, now)
 	r, err := s.Report(now)
 	must(t, err)
-	if r.Funnel.Sent == 0 || len(r.ReadLatency) == 0 || r.SharedMailboxes == 0 || r.Unread == 0 {
-		t.Fatalf("synthetic data too thin: %+v", r.Funnel)
+	if r.SharedWorktrees == 0 || r.Totals["warn"] == 0 || r.WarningsCoordinated == 0 {
+		t.Fatalf("synthetic data too thin: %+v", r)
 	}
-	out := filepath.Join(home, "d.html")
-	must(t, writeDashboard(out, r, time.Unix(now, 0)))
+	return &fullReport{Local: r, Hub: syntheticHub(now), HubURL: "https://hub.example.invalid"}, now
+}
+
+// TestDashboardSynthetic renders a month of synthetic data. Set
+// PIGEONHOLE_DASHBOARD_OUT to a file path to keep the page, which is how the
+// screenshots in the docs are made; the unavailable-hub variant is written
+// next to it as <path>.offline.html.
+func TestDashboardSynthetic(t *testing.T) {
+	fr, now := synthetic(t)
+	out := filepath.Join(t.TempDir(), "d.html")
+	must(t, writeDashboard(out, fr, time.Unix(now, 0)))
 	b, err := os.ReadFile(out)
 	must(t, err)
-	for _, want := range []string{"</html>", "api-dubai", "From send to reply", "gone"} {
+	for _, want := range []string{"</html>", "api-dubai", "hermes", "From send to reply", "Agents on the hub", "Collisions", "Hook health"} {
 		if !bytes.Contains(b, []byte(want)) {
 			t.Errorf("dashboard lacks %q", want)
 		}
 	}
-	if bytes.Contains(b, []byte("<script")) || bytes.Contains(b, []byte("synthetic body")) {
-		t.Error("dashboard must have no scripts and no message bodies")
+	if bytes.Contains(b, []byte("<script")) || bytes.Contains(b, []byte("unavailable")) {
+		t.Error("dashboard must have no scripts, and the hub answered")
+	}
+
+	fr.Hub, fr.HubErr = nil, "hub unreachable: dial tcp: connection refused"
+	off := filepath.Join(t.TempDir(), "off.html")
+	must(t, writeDashboard(off, fr, time.Unix(now, 0)))
+	ob, err := os.ReadFile(off)
+	must(t, err)
+	for _, want := range []string{"Mail numbers are unavailable", "connection refused", "hub.example.invalid", "Collisions", "api-dubai", "Hook health"} {
+		if !bytes.Contains(ob, []byte(want)) {
+			t.Errorf("offline dashboard lacks %q", want)
+		}
+	}
+	if bytes.Contains(ob, []byte("Agents on the hub")) {
+		t.Error("offline dashboard must not show hub sections")
 	}
 	if p := os.Getenv("PIGEONHOLE_DASHBOARD_OUT"); p != "" {
 		must(t, os.WriteFile(p, b, 0o644))
+		must(t, os.WriteFile(p+".offline.html", ob, 0o644))
 		var buf bytes.Buffer
-		writeStats(&buf, r)
+		fr.Hub = syntheticHub(now)
+		writeStats(&buf, fr)
 		os.WriteFile(p+".stats.txt", buf.Bytes(), 0o644)
 	}
 }
 
-// Every value is escaped: a name or status that reached the database
-// without going through the sanitizers still cannot inject markup.
+// Every value is escaped: a name or status that reached the database or
+// came from the hub without going through the sanitizers still cannot
+// inject markup.
 func TestDashboardEscapes(t *testing.T) {
 	home := t.TempDir()
 	s, err := store.Open(home)
@@ -220,14 +246,17 @@ func TestDashboardEscapes(t *testing.T) {
 	must(t, err)
 	r, err := s.Report(now)
 	must(t, err)
+	h := syntheticHub(now)
+	evil := `</td><script>alert(2)</script>`
+	h.Agents[0].Status = &evil
 	out := filepath.Join(home, "d.html")
-	must(t, writeDashboard(out, r, time.Now()))
+	must(t, writeDashboard(out, &fullReport{Local: r, Hub: h}, time.Now()))
 	b, _ := os.ReadFile(out)
 	if bytes.Contains(b, []byte("<img")) || bytes.Contains(b, []byte("<script")) {
 		t.Fatal("unescaped markup in dashboard")
 	}
-	if !bytes.Contains(b, []byte("&lt;img")) {
-		t.Fatal("expected the escaped name in the page")
+	if !bytes.Contains(b, []byte("&lt;img")) || !bytes.Contains(b, []byte("&lt;script&gt;alert(2)")) {
+		t.Fatal("expected the escaped values in the page")
 	}
 }
 
@@ -239,9 +268,10 @@ func TestDashboardEmpty(t *testing.T) {
 	r, err := s.Report(time.Now().Unix())
 	must(t, err)
 	out := filepath.Join(home, "d.html")
-	must(t, writeDashboard(out, r, time.Now()))
+	empty := &hub.Stats{Days: 14, Aging: map[string]int{}}
+	must(t, writeDashboard(out, &fullReport{Local: r, Hub: empty}, time.Now()))
 	b, _ := os.ReadFile(out)
-	for _, want := range []string{"No mail sent yet", "Nobody here yet", "No hook runs recorded"} {
+	for _, want := range []string{"No mail in this window", "Inbox zero", "Nobody on the hub yet", "Nobody here yet", "No hook runs recorded"} {
 		if !bytes.Contains(b, []byte(want)) {
 			t.Errorf("empty dashboard lacks the %q empty state", want)
 		}

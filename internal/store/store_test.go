@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -45,145 +44,6 @@ func TestSanitizeStatusMatchesShell(t *testing.T) {
 	}
 }
 
-func TestNoticeOncePerArrival(t *testing.T) {
-	s := openT(t, t.TempDir())
-	now := time.Now().Unix()
-	must(t, s.Join("alpha-alpha", "", "", "", now))
-	must(t, s.Join("beta-beta", "", "", "", now))
-	notified := func(a *Agent) int64 { return a.NotifiedID }
-	announce := func() *Notice {
-		_, max, err := s.PendingNotice("alpha-alpha", notified)
-		must(t, err)
-		if max == 0 {
-			return nil
-		}
-		n, err := s.ClaimNotice("alpha-alpha", max, false, "prompt", "", now)
-		must(t, err)
-		return n
-	}
-	if announce() != nil {
-		t.Fatal("notice with no mail")
-	}
-	id1, _ := s.Send("beta-beta", "alpha-alpha", "", "older", 0, now, "")
-	id2, _ := s.Send("beta-beta", "alpha-alpha", "", "newer", 0, now, "") // same second
-	if id2 <= id1 {
-		t.Fatalf("ids must grow within one second: %d then %d", id1, id2)
-	}
-	if n := announce(); n == nil || n.Unread != 2 || n.Senders[0] != "beta-beta" {
-		t.Fatalf("first notice = %+v", n)
-	}
-	if announce() != nil {
-		t.Fatal("announced twice")
-	}
-	must(t, s.Archive(id2, "alpha-alpha", "", now))
-	if announce() != nil {
-		t.Fatal("archiving the newest re-announced the rest")
-	}
-	s.Send("beta-beta", "alpha-alpha", "", "newest", 0, now, "")
-	if n := announce(); n == nil || n.Unread != 2 {
-		t.Fatalf("new arrival not announced: %+v", n)
-	}
-}
-
-// Twenty writers on separate connections, as twenty hook processes would
-// be, plus readers racing to announce. No message may be lost and no
-// arrival announced twice.
-func TestConcurrentSendAndNotice(t *testing.T) {
-	home := t.TempDir()
-	s := openT(t, home)
-	now := time.Now().Unix()
-	const writers, each = 20, 15
-	for i := 0; i < writers; i++ {
-		must(t, s.Join(fmt.Sprintf("w-%02d", i), "", "", "", now))
-	}
-	must(t, s.Join("inbox-box", "", "", "", now))
-
-	var wg sync.WaitGroup
-	errs := make(chan error, writers*each*2)
-	var mu sync.Mutex
-	var announced []int64
-	stop := make(chan struct{})
-	for i := 0; i < writers; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			c, err := Open(home)
-			if err != nil {
-				errs <- err
-				return
-			}
-			defer c.Close()
-			for k := 0; k < each; k++ {
-				if _, err := c.Send(fmt.Sprintf("w-%02d", i), "inbox-box", "", fmt.Sprintf("m %d %d", i, k), 0, now, ""); err != nil {
-					errs <- err
-				}
-			}
-		}(i)
-	}
-	var rg sync.WaitGroup
-	for r := 0; r < 5; r++ {
-		rg.Add(1)
-		go func() {
-			defer rg.Done()
-			c, err := Open(home)
-			if err != nil {
-				errs <- err
-				return
-			}
-			defer c.Close()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				_, max, err := c.PendingNotice("inbox-box", func(a *Agent) int64 { return a.NotifiedID })
-				if err != nil {
-					errs <- err
-					return
-				}
-				if max == 0 {
-					continue
-				}
-				n, err := c.ClaimNotice("inbox-box", max, false, "post-tool", "", now)
-				if err != nil {
-					errs <- err
-					return
-				}
-				if n != nil {
-					mu.Lock()
-					announced = append(announced, max)
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	close(stop)
-	rg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
-	}
-	ms, err := s.Unread("inbox-box")
-	must(t, err)
-	if len(ms) != writers*each {
-		t.Fatalf("lost messages: %d of %d", len(ms), writers*each)
-	}
-	seen := map[int64]bool{}
-	for _, m := range announced {
-		if seen[m] {
-			t.Fatalf("arrival up to id %d announced twice", m)
-		}
-		seen[m] = true
-	}
-	sorted := append([]int64(nil), announced...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	if a, _ := s.Agent("inbox-box"); len(sorted) > 0 && a.NotifiedID != sorted[len(sorted)-1] {
-		t.Fatalf("high-water mark %d is not the last announcement %d", a.NotifiedID, sorted[len(sorted)-1])
-	}
-}
-
 func TestSessionsAndEnd(t *testing.T) {
 	s := openT(t, t.TempDir())
 	now := time.Now().Unix()
@@ -202,8 +62,8 @@ func TestSessionsAndEnd(t *testing.T) {
 	if len(live) != 0 {
 		t.Fatal("ended agent still live")
 	}
-	if _, err := s.Send("a-wt", "a-wt", "", "x", 0, now, ""); err != nil {
-		t.Fatal("ended agent must stay addressable")
+	if a, _ := s.Agent("a-wt"); a == nil || a.Retired {
+		t.Fatal("ended agent must stay on record")
 	}
 }
 
@@ -214,17 +74,21 @@ func TestSweepRetention(t *testing.T) {
 	must(t, s.Join("me-me", "", "", "", now))
 	must(t, s.Join("stale-stale", "", "", "", old))
 	must(t, s.Join("quiet-quiet", "", "", "", now-5*Day))
-	unread, _ := s.Send("me-me", "stale-stale", "", "never read", 0, old, "")
-	arch, _ := s.Send("stale-stale", "me-me", "", "acted on", 0, old, "")
-	must(t, s.Archive(arch, "me-me", "", old))
-	must(t, s.Log("send", "x", "", 0, "y/1", 1))
+	must(t, s.Log("send", "x", "", 0, "y/", 1))
+	queued, _ := s.Enqueue(Queued{Sender: "me-me", Kind: "direct", Recipient: "x", Text: "never sent"}, old)
+	sent, _ := s.Enqueue(Queued{Sender: "me-me", Kind: "direct", Recipient: "x", Text: "sent long ago"}, old)
+	_, err := s.MarkSent(sent, 99, old)
+	must(t, err)
 	must(t, s.Sweep("me-me", now))
 
-	if m, _ := s.Message(unread); m == nil {
-		t.Fatal("unread mail deleted")
+	var n int
+	s.DB.QueryRow(`SELECT count(*) FROM outbox WHERE id = ?`, queued).Scan(&n)
+	if n != 1 {
+		t.Fatal("a queued send must never age out")
 	}
-	if m, _ := s.Message(arch); m != nil {
-		t.Fatal("old archived mail kept")
+	s.DB.QueryRow(`SELECT count(*) FROM outbox WHERE id = ?`, sent).Scan(&n)
+	if n != 0 {
+		t.Fatal("an old sent outbox row was kept")
 	}
 	if a, _ := s.Agent("stale-stale"); a == nil || !a.Retired {
 		t.Fatal("stale mailbox not retired (or deleted)")
@@ -232,14 +96,10 @@ func TestSweepRetention(t *testing.T) {
 	if a, _ := s.Agent("quiet-quiet"); a.Retired {
 		t.Fatal("quiet mailbox inside the stale horizon retired")
 	}
-	if _, err := s.Send("me-me", "stale-stale", "", "x", 0, now, ""); err != ErrNoMailbox {
-		t.Fatalf("send to a retired mailbox: %v", err)
-	}
 	must(t, s.Join("stale-stale", "", "", "", now))
-	if ms, _ := s.Unread("stale-stale"); len(ms) != 1 {
-		t.Fatal("rejoining a retired mailbox must bring its unread mail back")
+	if a, _ := s.Agent("stale-stale"); a.Retired {
+		t.Fatal("rejoining must bring a retired worktree back")
 	}
-	var n int
 	s.DB.QueryRow(`SELECT count(*) FROM events WHERE at = 1`).Scan(&n)
 	if n != 0 {
 		t.Fatal("old events not trimmed")
@@ -272,49 +132,6 @@ func asClaimed(err error, ec **ErrClaimed) bool {
 	e, ok := err.(*ErrClaimed)
 	*ec = e
 	return ok
-}
-
-func TestSearchAndThread(t *testing.T) {
-	s := openT(t, t.TempDir())
-	now := time.Now().Unix()
-	must(t, s.Join("a-a", "", "", "", now))
-	must(t, s.Join("b-b", "", "", "", now))
-	must(t, s.Join("c-c", "", "", "", now))
-	q, _ := s.Send("b-b", "a-a", "tokens", "Renamed UserSession.token to access_token", 0, now, "")
-	r, _ := s.Send("a-a", "b-b", "", "thanks, rebasing", q, now, "")
-	s.Send("b-b", "c-c", "", "token secrets for c only", 0, now, "")
-	must(t, s.Archive(q, "a-a", "", now))
-
-	hits, err := s.Search("a-a", "token", 10)
-	must(t, err)
-	if len(hits) != 1 || hits[0].ID != q {
-		t.Fatalf("search = %+v (archived mail must be found, others' must not)", hits)
-	}
-	if _, err := s.Search("a-a", `"unbalanced AND (`, 10); err != nil {
-		t.Fatalf("odd input must not be a syntax error: %v", err)
-	}
-	th, err := s.Thread(r, "a-a")
-	must(t, err)
-	if len(th) != 2 || th[0].ID != q || th[1].ReplyTo != q {
-		t.Fatalf("thread = %+v", th)
-	}
-	if _, err := s.Thread(q, "c-c"); err != ErrNotYours {
-		t.Fatal("a thread you are not part of must stay private")
-	}
-}
-
-func TestArchiveConfined(t *testing.T) {
-	s := openT(t, t.TempDir())
-	now := time.Now().Unix()
-	must(t, s.Join("a-a", "", "", "", now))
-	must(t, s.Join("b-b", "", "", "", now))
-	id, _ := s.Send("a-a", "b-b", "", "for b", 0, now, "")
-	if err := s.Archive(id, "a-a", "", now); err != ErrNotYours {
-		t.Fatalf("archiving a peer's message: %v", err)
-	}
-	if ms, _ := s.Unread("b-b"); len(ms) != 1 {
-		t.Fatal("peer's message moved")
-	}
 }
 
 // writeLegacy builds a shell-era store: two mailboxes, unread and archived
@@ -356,29 +173,29 @@ func TestMigration(t *testing.T) {
 	if r == nil {
 		t.Fatal("legacy store not imported")
 	}
-	if r.Agents != 3 || r.Retired != 1 || r.Unread != 4 || r.Archived != 1 || r.Sessions != 1 || r.Touched != 1 || r.Events != 1 {
+	if r.Agents != 3 || r.Retired != 1 || r.Sessions != 1 || r.Touched != 1 {
 		t.Fatalf("imported %s", r)
 	}
 	a, _ := s.Agent("alpha-alpha")
 	if a.Status != "on auth" {
 		t.Fatalf("status %q", a.Status)
 	}
-	ms, _ := s.Unread("alpha-alpha")
-	if len(ms) != 3 || ms[0].Body != "first\n" || ms[2].From != "gamma-gamma" {
-		t.Fatalf("unread = %+v", ms)
+	if a.NotifiedID != 0 || a.StopID != 0 {
+		t.Fatal("old local marks must not carry over to hub ids")
 	}
-	// Both announced messages stay announced; the unannounced one is newer.
-	if a.NotifiedID != ms[1].ID {
-		t.Fatalf("notified_id = %d, want %d", a.NotifiedID, ms[1].ID)
-	}
-	if id, _ := s.ByLegacyName("alpha-alpha", "20261201-100000-1-11-beta-beta.md"); id != ms[0].ID {
-		t.Fatal("legacy filename does not resolve")
+	if hits, _ := s.Touched("someone-else", "123-alpha", "src/app.py", 0); len(hits) != 1 {
+		t.Fatal("edit history not imported")
 	}
 	if old, _ := s.Agent("old-old"); old == nil || !old.Retired {
 		t.Fatal("retired mailbox not imported as retired")
 	}
 	if _, err := os.Stat(filepath.Join(mail, "alpha-alpha", "20261201-100000-1-11-beta-beta.md")); err != nil {
 		t.Fatal("migration must leave the old files in place")
+	}
+	var tables int
+	s.DB.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name IN ('messages', 'messages_fts')`).Scan(&tables)
+	if tables != 0 {
+		t.Fatal("a fresh store must have no local mail tables")
 	}
 	s.Close()
 
@@ -388,9 +205,9 @@ func TestMigration(t *testing.T) {
 		t.Fatal("imported twice")
 	}
 	var n int
-	s2.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&n)
-	if n != 5 {
-		t.Fatalf("%d messages after reopening, want 5", n)
+	s2.DB.QueryRow(`SELECT count(*) FROM touched`).Scan(&n)
+	if n != 1 {
+		t.Fatalf("%d edits after reopening, want 1", n)
 	}
 }
 
@@ -424,39 +241,6 @@ func TestConcurrentFirstOpen(t *testing.T) {
 	}
 }
 
-func TestReportFunnelNested(t *testing.T) {
-	s := openT(t, t.TempDir())
-	now := time.Now().Unix()
-	must(t, s.Join("a-a", "", "", "", now))
-	must(t, s.Join("b-b", "", "", "", now))
-	q, _ := s.Send("b-b", "a-a", "", "q", 0, now-600, "")
-	must(t, s.MarkRead(q, "a-a", "", now-300)) // read without a notice
-	s.Send("a-a", "b-b", "", "r", q, now-200, "")
-	r, err := s.Report(now)
-	must(t, err)
-	f := r.Funnel
-	if !(f.Sent >= f.Noticed && f.Noticed >= f.Read && f.Read >= f.Replied) || f.Replied != 1 {
-		t.Fatalf("funnel not nested: %+v", f)
-	}
-	if store := Median(r.ReplyLatency); store != 400 {
-		t.Fatalf("time to reply %d, want 400", store)
-	}
-}
-
-// FTS5 ships in every modernc.org/sqlite build, which is why search has no
-// substring fallback. If a dependency bump ever drops it, this fails first.
-func TestFTS5AlwaysPresent(t *testing.T) {
-	s := openT(t, t.TempDir())
-	var used int
-	must(t, s.DB.QueryRow(`SELECT sqlite_compileoption_used('ENABLE_FTS5')`).Scan(&used))
-	if used != 1 {
-		t.Fatal("this SQLite build has no FTS5")
-	}
-	if _, err := s.DB.Exec(`SELECT count(*) FROM messages_fts`); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // The legacy import belongs to database creation only. A database that
 // already has a version never imports at Open, and a later schema version is
 // reached through its stepwise migration instead.
@@ -470,9 +254,9 @@ func TestLegacyImportOnlyAtVersionZeroAndStepwiseUpgrades(t *testing.T) {
 		t.Fatal("legacy import ran against an existing database")
 	}
 	var n int
-	must(t, s.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&n))
+	must(t, s.DB.QueryRow(`SELECT count(*) FROM agents`).Scan(&n))
 	if n != 0 {
-		t.Fatalf("%d messages imported at open", n)
+		t.Fatalf("%d worktrees imported at open", n)
 	}
 	s.Close()
 
@@ -552,19 +336,188 @@ func TestIsBusy(t *testing.T) {
 	}
 }
 
-// Notices without a session id cannot be attributed, so they are neither
-// "acted on" nor "ignored": they leave the metric alone.
-func TestNoticesWithoutSessionAreNotUnacted(t *testing.T) {
+// A database created by the first 1.0 build (schema 1, local mail) moves to
+// schema 2: the marks reset, because they were local message ids and the hub
+// counts from its own; the outbox and check time appear; the old mail table
+// is left alone.
+func TestUpgradeFromLocalMailSchema(t *testing.T) {
+	home := t.TempDir()
+	dir := HoleDir(home)
+	must(t, os.MkdirAll(dir, 0o700))
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, DBName))
+	must(t, err)
+	for _, q := range []string{
+		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		`CREATE TABLE agents (name TEXT PRIMARY KEY, repo_key TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '',
+			joined_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '', status_at INTEGER NOT NULL DEFAULT 0,
+			retired_at INTEGER, notified_id INTEGER NOT NULL DEFAULT 0, stop_id INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE sessions (agent TEXT NOT NULL, session_id TEXT NOT NULL, started_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, ended_at INTEGER, PRIMARY KEY (agent, session_id))`,
+		`CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+		`CREATE TABLE touched (agent TEXT NOT NULL, repo_key TEXT NOT NULL, relpath TEXT NOT NULL, at INTEGER NOT NULL)`,
+		`CREATE TABLE warned (agent TEXT NOT NULL, peer TEXT NOT NULL, kind TEXT NOT NULL, repo_key TEXT NOT NULL, relpath TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent, peer, kind, repo_key, relpath, at)) WITHOUT ROWID`,
+		`CREATE TABLE claims (repo_key TEXT NOT NULL, relpath TEXT NOT NULL, agent TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (repo_key, relpath))`,
+		`CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, event TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '', msg_id INTEGER, arg TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE hook_stats (day INTEGER NOT NULL, hook TEXT NOT NULL, bucket INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, hook, bucket)) WITHOUT ROWID`,
+		`INSERT INTO agents (name, joined_at, status, notified_id, stop_id) VALUES ('a-a', 1, 'on auth', 812, 812)`,
+		`INSERT INTO messages (from_agent, to_agent, body, created_at) VALUES ('b-b', 'a-a', 'kept', 1)`,
+		`PRAGMA user_version = 1`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%v\n%s", err, q)
+		}
+	}
+	db.Close()
+	s := openT(t, home)
+	a, err := s.Agent("a-a")
+	must(t, err)
+	if a == nil || a.Status != "on auth" || a.NotifiedID != 0 || a.StopID != 0 || a.CheckedAt != 0 {
+		t.Fatalf("after upgrade: %+v", a)
+	}
+	if _, err := s.Enqueue(Queued{Sender: "a-a", Kind: "direct", Recipient: "b-b", Text: "x"}, 1); err != nil {
+		t.Fatal("outbox missing after upgrade:", err)
+	}
+	var n int
+	s.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&n)
+	if n != 1 {
+		t.Fatal("the upgrade must leave the old mail table alone")
+	}
+}
+
+// The post-tool check is shared: within the gap exactly one caller wins,
+// and a gap of zero (prompt, stop) always wins.
+func TestClaimCheckThrottle(t *testing.T) {
 	s := openT(t, t.TempDir())
 	now := time.Now().Unix()
 	must(t, s.Join("a-a", "", "", "", now))
-	must(t, s.Log("notify", "a-a", "", 0, "prompt", now-100))      // no session: excluded
-	must(t, s.Log("notify", "a-a", "sess-1", 0, "prompt", now-90)) // session, never acted on
-	must(t, s.Log("notify", "a-a", "sess-2", 0, "prompt", now-80)) // session, then read
-	must(t, s.Log("read", "a-a", "sess-2", 1, "", now-70))
-	r, err := s.Report(now)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := 0
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := s.ClaimCheck("a-a", now, 60)
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("%d checks won inside one minute, want 1", wins)
+	}
+	if ok, _ := s.ClaimCheck("a-a", now+30, 60); ok {
+		t.Fatal("a check 30 s later must wait")
+	}
+	if ok, _ := s.ClaimCheck("a-a", now+60, 60); !ok {
+		t.Fatal("a check a minute later must go")
+	}
+	if ok, _ := s.ClaimCheck("a-a", now+61, 0); !ok {
+		t.Fatal("gap zero always checks")
+	}
+}
+
+// Notices are high-water marks: one winner per arrival, never again for the
+// same or an older id, and session start only ever raises the mark.
+func TestNoticeMarks(t *testing.T) {
+	s := openT(t, t.TempDir())
+	must(t, s.Join("a-a", "", "", "", 1))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := 0
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, _ := s.ClaimNotice("a-a", 40, false); ok {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("%d hooks announced one arrival", wins)
+	}
+	if ok, _ := s.ClaimNotice("a-a", 39, false); ok {
+		t.Fatal("an older newest id (the newest was archived) is not an arrival")
+	}
+	if ok, _ := s.ClaimNotice("a-a", 40, true); !ok {
+		t.Fatal("the stop mark is separate from the notice mark")
+	}
+	must(t, s.MarkAnnounced("a-a", 30))
+	if a, _ := s.Agent("a-a"); a.NotifiedID != 40 {
+		t.Fatalf("session start lowered the mark to %d", a.NotifiedID)
+	}
+	must(t, s.MarkAnnounced("a-a", 50))
+	if ok, _ := s.ClaimNotice("a-a", 50, false); ok {
+		t.Fatal("what session start reported must not be announced again")
+	}
+}
+
+// The outbox hands out rows oldest first, records the hub id exactly once,
+// and a refused row stops blocking the queue.
+func TestOutboxOrderAndExactlyOnce(t *testing.T) {
+	s := openT(t, t.TempDir())
+	var ids []int64
+	for i := 0; i < 3; i++ {
+		id, err := s.Enqueue(Queued{Sender: "a-a", Kind: "direct", Recipient: "b-b", Text: fmt.Sprint("m", i)}, int64(i))
+		must(t, err)
+		ids = append(ids, id)
+	}
+	q, _ := s.NextQueued()
+	if q == nil || q.ID != ids[0] || q.Text != "m0" || !strings.HasPrefix(q.ClientID, "ph-") {
+		t.Fatalf("next = %+v", q)
+	}
+	if ok, _ := s.MarkSent(ids[0], 101, 5); !ok {
+		t.Fatal("first MarkSent must record")
+	}
+	if ok, _ := s.MarkSent(ids[0], 102, 6); ok {
+		t.Fatal("a second MarkSent must not overwrite the hub id")
+	}
+	must(t, s.MarkFailed(ids[1], "no such agent", 7))
+	q, _ = s.NextQueued()
+	if q == nil || q.ID != ids[2] {
+		t.Fatalf("a refused row must not block the queue: next = %+v", q)
+	}
+	must(t, s.MarkAttempt(ids[2], "connection refused"))
+	if q, _ := s.NextQueued(); q == nil || q.Attempts != 1 {
+		t.Fatal("an attempt that did not reach the hub keeps the row queued")
+	}
+	queued, sent, failed, err := s.OutboxCounts()
 	must(t, err)
-	if r.NoticesWithSession != 2 || r.NoticesUnacted != 1 {
-		t.Fatalf("with session %d, unacted %d; want 2 and 1", r.NoticesWithSession, r.NoticesUnacted)
+	if queued != 1 || sent != 1 || failed != 1 {
+		t.Fatalf("counts %d %d %d", queued, sent, failed)
+	}
+}
+
+// One flusher at a time: a live lease is exclusive, renewable by its
+// owner, and taken over only once it expires.
+func TestLease(t *testing.T) {
+	s := openT(t, t.TempDir())
+	if ok, _ := s.TakeLease("outbox", "p1", 100, 60); !ok {
+		t.Fatal("a free lease must be taken")
+	}
+	if ok, _ := s.TakeLease("outbox", "p2", 110, 60); ok {
+		t.Fatal("a live lease is exclusive")
+	}
+	if ok, _ := s.TakeLease("outbox", "p1", 150, 60); !ok {
+		t.Fatal("the owner renews")
+	}
+	if ok, _ := s.TakeLease("outbox", "p2", 200, 60); ok {
+		t.Fatal("renewed until 210")
+	}
+	if ok, _ := s.TakeLease("outbox", "p2", 211, 60); !ok {
+		t.Fatal("an expired lease is taken over")
+	}
+	must(t, s.ReleaseLease("outbox", "p1")) // not the owner any more: no effect
+	if ok, _ := s.TakeLease("outbox", "p3", 212, 60); ok {
+		t.Fatal("a stale owner cannot release someone else's lease")
 	}
 }
