@@ -1,0 +1,119 @@
+#!/bin/sh
+# pigeonhole launcher. The real program is a Go binary; this finds or builds
+# one for this machine and execs it with the same arguments.
+#
+#   1. bin/pigeonhole-<os>-<arch>   a prebuilt release binary, if present
+#   2. bin/.build/pigeonhole        built on this machine by step 3 earlier
+#   3. go build                     when a Go toolchain is available
+#   4. otherwise a clear error; as a hook, exit 0 so the session continues
+#
+# hooks/hooks.json runs bin/.build/pigeonhole directly and falls back to
+# this script only when it is missing: a second shell per hook costs more
+# than everything the binary does on the hot path.
+#
+# It runs before every hook, so the common path forks nothing: the script
+# path is resolved with parameter expansion, and uname only runs when a
+# prebuilt binary exists to choose between.
+#
+# ~/.pigeonhole/bin/pigeonhole is a symlink to this file. PIGEONHOLE_LAUNCHER
+# tells the binary where this file really is, so the session-start hook can
+# keep that symlink pointed here and not at a binary that changes name.
+
+self=$0
+case $self in /*) ;; *) self=$PWD/$self ;; esac
+while [ -L "$self" ]; do
+  t=$(readlink "$self") || break
+  case $t in /*) self=$t ;; *) self=${self%/*}/$t ;; esac
+done
+dir=${self%/*}
+root=${dir%/*}
+PIGEONHOLE_LAUNCHER=$self
+export PIGEONHOLE_LAUNCHER
+
+prebuilt=
+for f in "$dir"/pigeonhole-*-*; do
+  [ -f "$f" ] && prebuilt=1
+  break
+done
+if [ -n "$prebuilt" ]; then
+  case $(uname -sm 2>/dev/null) in
+    "Darwin arm64")                  p=darwin-arm64 ;;
+    "Darwin x86_64")                 p=darwin-amd64 ;;
+    "Linux x86_64")                  p=linux-amd64 ;;
+    "Linux aarch64"|"Linux arm64")   p=linux-arm64 ;;
+    *)                               p= ;;
+  esac
+  if [ -n "$p" ] && [ -x "$dir/pigeonhole-$p" ]; then
+    # hooks.json tries bin/.build/pigeonhole before this launcher, which
+    # saves a shell per hook; point it at the prebuilt binary once.
+    [ -e "$dir/.build/pigeonhole" ] || { mkdir -p "$dir/.build" && ln -s "../pigeonhole-$p" "$dir/.build/pigeonhole"; } 2>/dev/null
+    exec "$dir/pigeonhole-$p" "$@"
+  fi
+fi
+
+built="$dir/.build/pigeonhole"
+[ -x "$built" ] && exec "$built" "$@"
+
+# Hooks run with whatever PATH the client has, which may not include a
+# Homebrew or /usr/local Go.
+gobin=$(command -v go 2>/dev/null)
+for g in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go "$HOME/go/bin/go" /usr/lib/go/bin/go; do
+  [ -n "$gobin" ] && break
+  [ -x "$g" ] && gobin=$g
+done
+
+hook=
+[ "${1:-}" = hook ] && hook=1
+
+if [ -n "$gobin" ] && [ -f "$root/go.mod" ]; then
+  mkdir -p "$dir/.build" 2>/dev/null
+  log="$dir/.build/build.log"
+  build() {
+    tmp="$built.tmp.$$"
+    ( cd "$root" && CGO_ENABLED=0 "$gobin" build -trimpath -ldflags='-s -w' -o "$tmp" ./cmd/pigeonhole ) >"$log" 2>&1 &&
+      mv -f "$tmp" "$built"
+    st=$?
+    rm -f "$tmp"
+    return $st
+  }
+  if [ -n "$hook" ]; then
+    # The first build compiles SQLite and can take a minute, longer than any
+    # hook timeout. Start it in the background, detached from the hook's
+    # pipes, and let this hook pass. A lock directory keeps concurrent hooks
+    # from starting a build each; one older than ten minutes is abandoned.
+    cat >/dev/null
+    lock="$dir/.build/lock"
+    if [ -d "$lock" ] && [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+      rmdir "$lock" 2>/dev/null
+    fi
+    if mkdir "$lock" 2>/dev/null; then
+      ( build; rmdir "$lock" ) </dev/null >/dev/null 2>&1 &
+      echo "pigeonhole: building the binary in the background (first run); see $log" >&2
+    fi
+    exit 0
+  fi
+  echo "pigeonhole: building the binary once with $gobin (the first build downloads modules and takes a minute)..." >&2
+  if build; then
+    exec "$built" "$@"
+  fi
+  echo "pigeonhole: build failed; see $log" >&2
+  exit 1
+fi
+
+case $(uname -sm 2>/dev/null) in
+  "Darwin arm64") p=darwin-arm64 ;; "Darwin x86_64") p=darwin-amd64 ;;
+  "Linux x86_64") p=linux-amd64 ;; "Linux aarch64"|"Linux arm64") p=linux-arm64 ;;
+  *) p="<os>-<arch>" ;;
+esac
+cat >&2 <<EOF
+pigeonhole: no binary for this machine, and no Go toolchain to build one.
+  Either download pigeonhole-$p from
+    https://github.com/Baukebrenninkmeijer/pigeonhole/releases
+  into $dir/ and make it executable,
+  or install Go 1.26 or newer and run this command again.
+EOF
+if [ -n "$hook" ]; then
+  cat >/dev/null
+  exit 0
+fi
+exit 1
