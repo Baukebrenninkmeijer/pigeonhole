@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook session-start 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook session-start",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook session-start",
             "timeout": 10,
             "statusMessage": "Checking pigeonhole..."
           }
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook prompt 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook prompt",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook prompt",
             "timeout": 5
           }
         ]
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook pre-tool 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook pre-tool",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook pre-tool",
             "timeout": 5
           }
         ]
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook post-tool 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook post-tool",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook post-tool",
             "timeout": 5
           }
         ]
@@ -52,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook stop 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook stop",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook stop",
             "timeout": 5
           }
         ]
@@ -63,7 +63,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/.build/pigeonhole\" hook session-end 2>/dev/null || \"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook session-end",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/pigeonhole\" hook session-end",
             "timeout": 5
           }
         ]

@@ -35,10 +35,11 @@ jobs:
       - name: test
         run: go test -race ./...
 
-      - name: launcher parses under sh and dash
+      - name: launcher and installer parse under sh and dash
         run: |
           sh -n bin/pigeonhole
-          if command -v dash >/dev/null; then dash -n bin/pigeonhole; fi
+          sh -n install.sh
+          if command -v dash >/dev/null; then dash -n bin/pigeonhole; dash -n install.sh; fi
 
       - name: manifests are valid JSON
         run: |
