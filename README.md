@@ -12,18 +12,26 @@ There is no server, no daemon and no MCP. It is one small Go binary and one SQLi
 
 ## Install
 
-**Claude Code:**
+**1. The binary.** One line, any macOS or Linux machine with `curl`:
+
+```
+curl -fsSL https://raw.githubusercontent.com/Baukebrenninkmeijer/pigeonhole/main/install.sh | sh
+```
+
+It downloads `pigeonhole-<os>-<arch>` and `SHA256SUMS` from the latest GitHub release, installs the binary only if the checksum matches, and puts it in `~/.local/bin/pigeonhole` (it tells you if that is not on your `PATH`). Run it again any time to upgrade; an identical binary is left alone. `PIGEONHOLE_VERSION=1.0.0` pins a release and `PIGEONHOLE_BIN_DIR=/some/dir` changes the directory. Read the script first if you like: it is `install.sh` at the root of this repo, about 100 lines of POSIX sh, no sudo.
+
+**2. Claude Code:**
 
 ```
 /plugin marketplace add Baukebrenninkmeijer/pigeonhole
 /plugin install pigeonhole@pigeonhole
 ```
 
-That's it. The plugin registers the skill and its hooks. Nothing to add to `settings.json`, nothing to symlink.
-
-The plugin ships a POSIX sh launcher, not a binary. On first use it builds the binary with Go (in the background when a hook starts it, so a session never waits). No Go on the machine? Download `pigeonhole-<os>-<arch>` from the [latest release](https://github.com/Baukebrenninkmeijer/pigeonhole/releases/latest) into the plugin's `bin/` directory and `chmod +x` it; the launcher picks it up. `pigeonhole doctor` shows which binary is in use.
+The plugin registers the skill and its hooks. Nothing to add to `settings.json`, nothing to symlink. Its hooks run a small POSIX sh launcher, which uses the installed binary, but only if `pigeonhole version` is the plugin's own version, so a plugin update never runs a stale binary. If there is none (or an old one), the launcher builds one with Go in the background when Go is installed, and otherwise the session-start hook tells you on screen that pigeonhole is inactive and which command to run. A hook never downloads anything and never makes a session wait. `pigeonhole doctor` shows which binary is in use.
 
 **Upgrading from 0.x:** the first run imports `~/.pigeonhole/mail/` and `events.log` into `~/.pigeonhole/pigeonhole.db`, once, and leaves the old files where they are. Old message paths still work as ids. To roll back, reinstall 0.6 and delete `pigeonhole.db`; anything sent after the upgrade lives only in the database.
+
+**Restart every Claude session after upgrading.** A 0.x session that is still running keeps writing mail into the old `mail/` directory. Each session start and each `sweep` picks up what those files gained since the import (including a newer `.status`), so nothing is lost, but the old session cannot see mail sent from the new version and the two stay out of step until it is restarted.
 
 **Any [Agent Plugins](https://agent-plugins.org/) client:** install the repo as a plugin however your client does it. You get the skill; you do not get the hook, because hooks are not part of the portable spec. Have your agent run `pigeonhole join` once per session instead. `AGENTS.md` at the repo root says so in the form an agent will follow.
 
@@ -86,7 +94,7 @@ Every hook is the same binary: `pigeonhole hook <event>`. Hooks parse their JSON
 | PostToolUse | record edited files; the in-progress todo becomes your status |
 | SessionEnd | drop off the board when the worktree's last session ends, stay addressable |
 
-The post-tool hook runs after every tool call, so it is kept cheap: about 7 ms per call with no new mail on an idle Apple Silicon Mac, of which the binary's own work is 1 to 2 ms; the rest is process start-up.
+The post-tool hook runs after every tool call, so it is kept cheap. The binary's own work is 1 to 2 ms with no new mail; the rest is process start-up, and the launcher in front of it adds a second shell start (it forks nothing else once it has found the binary). Measured over 500 calls on a busy Apple Silicon Mac (load average about 19): 15 ms at the 10th percentile and 24 ms median through the launcher, against 11 and 15 ms for the binary behind a single shell, and 5 and 7 ms for a bare `sh -c true`.
 
 ## Metrics
 
