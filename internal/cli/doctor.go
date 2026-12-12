@@ -50,11 +50,7 @@ func (a *App) doctor() error {
 		a.store = s
 		var mode string
 		s.DB.QueryRow("PRAGMA journal_mode").Scan(&mode)
-		search := "full-text search"
-		if !s.FTS {
-			search = "substring search (no FTS5)"
-		}
-		say("store:", fmt.Sprintf("%s (journal %s, %s)", s.Path, mode, search))
+		say("store:", fmt.Sprintf("%s (journal %s, full-text search)", s.Path, mode))
 		if at := s.Meta("migrated_at"); at != "" {
 			say("migrated:", s.Meta("migrated_counts")+" from "+s.Meta("migrated_from")+"; the old files are kept for rollback")
 		}

@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -558,31 +559,12 @@ func bucketPct(b []int, n int, p float64) string {
 		acc += c
 		if acc >= want {
 			if i < len(HookBuckets) {
-				return "≤" + itoa(HookBuckets[i]) + "ms"
+				return "≤" + strconv.FormatInt(HookBuckets[i], 10) + "ms"
 			}
-			return ">" + itoa(HookBuckets[len(HookBuckets)-1]) + "ms"
+			return ">" + strconv.FormatInt(HookBuckets[len(HookBuckets)-1], 10) + "ms"
 		}
 	}
 	return "n/a"
-}
-
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	if neg {
-		return "-" + string(b)
-	}
-	return string(b)
 }
 
 func top(m map[string]int, n int) []Count {

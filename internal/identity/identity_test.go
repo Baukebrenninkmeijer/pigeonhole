@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -47,23 +48,11 @@ func TestCksumMatchesPOSIX(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := strings.Fields(string(out))[0]
-			if got := Cksum([]byte(in)); want != itoa(got) {
+			if got := Cksum([]byte(in)); want != strconv.FormatUint(uint64(got), 10) {
 				t.Errorf("Cksum(%q) = %d, system cksum %s", in, got, want)
 			}
 		}
 	}
-}
-
-func itoa(n uint32) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }
 
 func git(t *testing.T, dir string, args ...string) string {

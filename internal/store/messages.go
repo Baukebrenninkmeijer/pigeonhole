@@ -200,26 +200,16 @@ type SearchHit struct {
 }
 
 // Search finds the caller's own mail, sent or received, archived or not.
-// With FTS5 every word must match (prefix match on the last one); without it
-// the whole text is matched as a substring.
+// Every word must match; the last one matches as a prefix.
 func (s *Store) Search(me, text string, limit int) ([]SearchHit, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, errors.New("empty search")
 	}
-	var rows *sql.Rows
-	var err error
-	if s.FTS {
-		rows, err = s.DB.Query(`SELECT `+prefixed("m.", msgCols)+`, snippet(messages_fts, 1, '[', ']', '...', 12)
-			FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
-			WHERE messages_fts MATCH ? AND (m.to_agent = ? OR m.from_agent = ?)
-			ORDER BY m.id DESC LIMIT ?`, ftsQuery(text), me, me, limit)
-	} else {
-		like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(text) + "%"
-		rows, err = s.DB.Query(`SELECT `+msgCols+`, substr(body, 1, 80) FROM messages
-			WHERE (body LIKE ? ESCAPE '\' OR subject LIKE ? ESCAPE '\') AND (to_agent = ? OR from_agent = ?)
-			ORDER BY id DESC LIMIT ?`, like, like, me, me, limit)
-	}
+	rows, err := s.DB.Query(`SELECT `+prefixed("m.", msgCols)+`, snippet(messages_fts, 1, '[', ']', '...', 12)
+		FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+		WHERE messages_fts MATCH ? AND (m.to_agent = ? OR m.from_agent = ?)
+		ORDER BY m.id DESC LIMIT ?`, ftsQuery(text), me, me, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -270,8 +260,8 @@ type Notice struct {
 }
 
 // PendingNotice reports whether a mailbox holds an unread message above the
-// given high-water mark. It is a single read, so the common case on the hot
-// path, nothing new, never takes the write lock.
+// given high-water mark. It is two reads and no write; the hook that calls
+// it adds only a throttled session refresh and its hook_stats counter.
 func (s *Store) PendingNotice(name string, mark func(*Agent) int64) (*Agent, int64, error) {
 	a, err := s.Agent(name)
 	if err != nil || a == nil {
