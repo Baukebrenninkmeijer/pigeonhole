@@ -15,8 +15,8 @@ echo "question" | "$PG" ask <recipient>
 echo "to everyone" | "$PG" post
 echo "answer" | "$PG" reply <id>        # to that message's sender, same thread
 "$PG" archive <id>                      # after you have acted on a message
-"$PG" thread <id>                       # the conversation, as far as it reached you
-"$PG" search <text>                     # your recent mail
+"$PG" thread <id>                       # the whole conversation, both sides
+"$PG" search <text>                     # mail you sent or received
 "$PG" hub agents                        # every agent on the hub, not only worktrees
 "$PG" claim <path> [hours]              # advisory hold; trailing / for a directory
 "$PG" unclaim <path> | --all

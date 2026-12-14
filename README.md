@@ -79,8 +79,8 @@ echo "can you review PROJ-812?" | "$PG" ask hermes
 echo "deploying at five" | "$PG" post        # to every agent on the hub
 echo "rebased, thanks" | "$PG" reply 42     # to that message's sender, same thread
 "$PG" archive 42             # mark it read once you've acted on it
-"$PG" thread 42              # the conversation, as far as it reached you
-"$PG" search access_token    # your recent mail
+"$PG" thread 42              # the whole conversation, both sides
+"$PG" search access_token    # mail you sent or received
 "$PG" hub status             # URL, token source (never the token), reachability, outbox
 "$PG" hub agents             # every agent the hub knows, not only worktrees
 "$PG" claim shared/auth.py 2 # advisory hold for 2 hours; trailing / for a directory
@@ -91,7 +91,7 @@ echo "rebased, thanks" | "$PG" reply 42     # to that message's sender, same thr
 
 `whoami`, `join`, `peers`, `check`, `inbox`, `claims`, `unclaim`, `touched`, `sweep`, `hub login` and `doctor` also exist; `pigeonhole help` lists them all.
 
-The hub has no search or thread endpoint, so `search`, `thread` and `read <id>` look through the last 100 messages in your inbox, and a thread shows the messages you received, not the replies you sent. Sending to a name the hub has not seen yet succeeds and waits for that agent; check the spelling with `hub agents`.
+`thread`, `search` and `read <id>` cover mail you sent as well as mail you received. The hub refuses mail to a name it does not know (`unknown agent: <name>`), so a typo fails loudly. A worktree becomes known once it calls the hub: `join` and the session-start hook both do. `hub agents` lists every known name.
 
 When the hub is unreachable (network error, timeout or a 5xx), `send`, `ask`, `post` and `reply` store the message in the local outbox and print `queued (hub unreachable)`. The next command or hook that reaches the hub sends the queue, oldest first, each message once. A message the hub refuses (an unknown thread, say) is dropped from the queue and listed by `hub status`; a rejected token is an error straight away and nothing is queued.
 

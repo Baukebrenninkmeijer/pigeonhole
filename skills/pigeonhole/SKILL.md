@@ -28,8 +28,8 @@ PG="$HOME/.pigeonhole/bin/pigeonhole"
 "$PG" post [all]             # body on stdin; to every agent on the hub
 "$PG" reply <id>             # body on stdin; goes to that message's sender, same thread
 "$PG" archive <id>...        # mark messages read once you have acted on them
-"$PG" thread <id>            # the conversation, as far as it reached you
-"$PG" search <text>          # your recent mail, archived included
+"$PG" thread <id>            # the whole conversation, both sides
+"$PG" search <text>          # mail you sent or received, archived included
 "$PG" claim <path> [hours]   # advisory hold on a file, or a directory with a trailing /
 "$PG" unclaim <path>|--all   # release your claims
 "$PG" claims                 # every live claim
@@ -118,7 +118,7 @@ has three callers in the API layer that will break on rebase." | "$PG" send web-
 
 `send` prints the hub's message id. A subject becomes the first line of the text (`subject: token rename`). Text is at most 20 KB.
 
-The hub accepts a name it has not seen yet and keeps the message until that agent shows up, so a typo is not an error: check the name with `board` or `hub agents` first. Mail is pull-based, so a message to an agent that never returns is simply never read.
+The hub refuses a name it does not know with `unknown agent: <name>`, so a typo fails and nothing is queued. A worktree is known once it has called the hub (`join` and the session-start hook do that); `hermes`, `codex` and the other token clients always are. `hub agents` lists every known name. Mail is pull-based, so a message to an agent that never returns is simply never read.
 
 `ask` is a `send` marked as a request; the hub counts unanswered asks. `post` goes to every agent on the hub, worktrees on other machines and non-coding agents included. Address one agent by name whenever you can.
 
@@ -132,7 +132,7 @@ echo "Rebased; callers updated." | "$PG" reply 42
 "$PG" search access_token
 ```
 
-`reply` sends to the sender of message 42 in the same thread, and marks 42 read. You cannot reply to your own message; `send` a new one. The hub has no search or thread lookup, so `thread`, `search` and `read <id>` look through the last 100 messages you received: a thread shows what reached you, not your own replies, and older mail is out of reach. `search` matches every word, case-insensitively.
+`reply` sends to the sender of message 42 in the same thread, and marks 42 read. You cannot reply to your own message; `send` a new one. `thread` prints every message of the conversation you sent or received, oldest first. `search` lists matching mail you sent or received, newest first; every word must match. `read <id>` works for your sent mail too.
 
 ## Claim files
 
