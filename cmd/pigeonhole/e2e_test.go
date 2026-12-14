@@ -226,7 +226,7 @@ func TestIdentityAndMail(t *testing.T) {
 	is(t, "a peer's message stays unread", f.out(b, "", "check"), peer)
 	c := f.repo("gamma")
 	f.out(c, "", "join")
-	if r := f.run(c, "", "read", peer); r.code == 0 || !strings.Contains(r.err, "not in your inbox") {
+	if r := f.run(c, "", "read", peer); r.code == 0 || !strings.Contains(r.err, "not one you sent or received") {
 		t.Errorf("read refuses mail that is not yours: %+v", r)
 	}
 	contains(t, "read prints it", f.out(a, "", "read", id), "from: beta-beta")
@@ -243,6 +243,17 @@ func TestIdentityAndMail(t *testing.T) {
 	f.out(c, "can you review PROJ-812?", "ask", "alpha-alpha")
 	ms := f.hub.sent()
 	is(t, "ask kind", ms[len(ms)-1].Kind, "ask")
+
+	// A name the hub has never seen is refused, loudly, and not queued.
+	r := f.run(a, "typo", "send", "alpah-alpha")
+	if r.code == 0 || !strings.Contains(r.err, "unknown agent: alpah-alpha") || strings.Contains(r.out, "queued") {
+		t.Errorf("send to an unknown agent: %+v", r)
+	}
+	f.out(a, "hi", "send", "codex")
+	// join registers a worktree with the hub, so it is addressable at once.
+	d := f.repo("delta")
+	f.out(d, "", "join")
+	f.out(a, "welcome", "send", "delta-delta")
 }
 
 func TestLivenessHorizonsAndStatus(t *testing.T) {
@@ -550,7 +561,7 @@ func TestHubLoginAndStatus(t *testing.T) {
 	contains(t, "status says where the token came from", r.out, "set (from")
 	contains(t, "status checks the hub", r.out, "ok in")
 	lacks(t, "status never prints the token", r.out+r.err, hubToken)
-	f.out(a, "x", "send", "beta-beta") // the file is enough to send
+	f.out(a, "x", "send", "hermes") // the file is enough to send
 
 	// The environment overrides the file, one variable at a time.
 	r = f.runEnv(a, "", []string{"PIGEONHOLE_HUB_URL=", "PIGEONHOLE_HUB_TOKEN=wrong"}, "hub", "status")
@@ -660,7 +671,7 @@ func TestOfflineConcurrentSendsFlushOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			r := f.runEnv(a, fmt.Sprintf("m%02d", i), offline, "send", "beta-beta")
+			r := f.runEnv(a, fmt.Sprintf("m%02d", i), offline, "send", "hermes")
 			if r.code != 0 || !strings.HasPrefix(strings.TrimSpace(r.out), "queued") {
 				t.Errorf("offline send %d: %+v", i, r)
 			}
@@ -724,6 +735,11 @@ func TestReplyThreadSearch(t *testing.T) {
 	is(t, "replying archives the question", f.out(a, "", "check"), "")
 	th := f.out(b, "", "thread", reply)
 	contains(t, "thread shows the reply", th, "in-reply-to: "+q)
+	if i, j := strings.Index(th, "question about"), strings.Index(th, "answer"); i < 0 || j < i {
+		t.Errorf("thread shows both sides, oldest first:\n%s", th)
+	}
+	contains(t, "read <id> reaches sent mail", f.out(b, "", "read", q), "to: alpha-alpha")
+	contains(t, "search covers sent mail", f.out(b, "", "search", "token"), q)
 	if r := f.run(b, "", "reply", reply); r.code == 0 {
 		t.Error("an empty reply is refused")
 	}

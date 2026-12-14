@@ -20,6 +20,10 @@ import (
 
 const hubToken = "test-token-not-a-secret"
 
+// tokenClients are always addressable, like the hub's active token clients;
+// any other name only after it has made a hub call.
+var tokenClients = map[string]bool{"hermes": true, "grokbot": true, "codex": true, "claude-code": true}
+
 type fakeMsg struct {
 	ID        int64  `json:"id"`
 	Kind      string `json:"kind"`
@@ -123,7 +127,44 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 	h.known[as] = true
 	now := time.Now().Unix()
 
+	mine := func(m *fakeMsg) bool {
+		_, got := h.receipts[as][m.ID]
+		return m.From == as || got
+	}
+	if id, ok := strings.CutPrefix(r.URL.Path, "/hub/api/thread/"); ok {
+		n, _ := strconv.Atoi(id)
+		if n < 1 || n > len(h.msgs) || !mine(h.msgs[n-1]) {
+			reply(w, 404, map[string]any{"error": "no such thread", "id": n})
+			return
+		}
+		ms := []fakeMsg{}
+		for _, m := range h.msgs {
+			if m.ThreadID == h.msgs[n-1].ThreadID && mine(m) {
+				ms = append(ms, *m)
+			}
+		}
+		reply(w, 200, map[string]any{"messages": ms})
+		return
+	}
 	switch r.URL.Path {
+	case "/hub/api/search":
+		q := strings.Fields(strings.ToLower(r.URL.Query().Get("q")))
+		if len(q) == 0 {
+			fail(w, 400, "q is empty")
+			return
+		}
+		ms := []fakeMsg{}
+		for i := len(h.msgs) - 1; i >= 0; i-- {
+			m := h.msgs[i]
+			hit := mine(m)
+			for _, word := range q {
+				hit = hit && strings.Contains(strings.ToLower(m.Text), word)
+			}
+			if hit {
+				ms = append(ms, *m)
+			}
+		}
+		reply(w, 200, map[string]any{"messages": ms})
 	case "/hub/api/messages":
 		kind, text := str("kind"), str("text")
 		if strings.TrimSpace(text) == "" {
@@ -151,7 +192,10 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 				fail(w, 400, "to is required")
 				return
 			}
-			h.known[m.To] = true
+			if !h.known[m.To] && !tokenClients[m.To] {
+				reply(w, 404, map[string]string{"error": "unknown agent", "agent": m.To})
+				return
+			}
 			to = []string{m.To}
 		case "reply":
 			pid, _ := body["parent_id"].(float64)

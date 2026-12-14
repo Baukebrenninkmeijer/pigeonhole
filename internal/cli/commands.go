@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -23,7 +24,22 @@ func (a *App) join() error {
 		return fmt.Errorf("cannot create mailbox: %w", err)
 	}
 	fmt.Fprintln(a.Stdout, w.Name)
+	a.register()
 	return nil
+}
+
+// register makes this worktree known to the hub, best effort and within a
+// second: the hub refuses mail to a name that has never called it. The
+// session-start hook does the same through its unread check.
+func (a *App) register() {
+	c, err := a.hubClient()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hookTimeout)
+	defer cancel()
+	_, err = c.Unread(ctx, a.as())
+	a.debug(err)
 }
 
 func (a *App) peers() error {

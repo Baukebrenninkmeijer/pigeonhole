@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"sort"
 	"strconv"
@@ -20,12 +21,12 @@ import (
 // has not taken yet.
 
 const (
-	cmdTimeout   = 10 * time.Second // one request from a command someone runs
-	hookTimeout  = time.Second      // one request from a hook
-	flushBudget  = 30 * time.Second // a command's whole outbox flush
-	leaseTTL     = 60               // seconds; renewed before every send
-	unreadLimit  = 100              // unread mail fetched by check, inbox and read
-	historyLimit = 100              // what search, thread and read <id> look through (the hub's cap)
+	cmdTimeout  = 10 * time.Second // one request from a command someone runs
+	hookTimeout = time.Second      // one request from a hook
+	flushBudget = 30 * time.Second // a command's whole outbox flush
+	leaseTTL    = 60               // seconds; renewed before every send
+	unreadLimit = 100              // unread mail fetched by check, inbox and read (the hub's cap)
+	searchLimit = 50
 )
 
 // errLeaseBusy means another process is flushing the outbox right now.
@@ -374,6 +375,9 @@ func (a *App) inbox() error {
 
 func (a *App) printMsg(m hub.Message) {
 	fmt.Fprintf(a.Stdout, "---\nid: %d\nkind: %s\nfrom: %s\n", m.ID, m.Kind, m.From)
+	if m.To != "" {
+		fmt.Fprintf(a.Stdout, "to: %s\n", m.To)
+	}
 	if m.Room != "" {
 		fmt.Fprintf(a.Stdout, "room: %s\n", m.Room)
 	}
@@ -388,9 +392,9 @@ func (a *App) printMsg(m hub.Message) {
 	fmt.Fprintf(a.Stdout, "---\n\n%s", body)
 }
 
-// read prints messages: all unread ones, or the given ids from this
-// worktree's inbox. It does not mark them read; `archive` does, once you
-// have acted on them.
+// read prints messages: all unread ones, or the given ids, sent or
+// received. It does not mark them read; `archive` does, once you have acted
+// on them. The hub has no get-by-id, so an id is looked up in its thread.
 func (a *App) read(args []string) error {
 	ids, err := msgIDs(args)
 	if err != nil {
@@ -401,21 +405,21 @@ func (a *App) read(args []string) error {
 		if ms, err = a.fetch(true, unreadLimit); err != nil {
 			return err
 		}
-	} else {
-		all, err := a.fetch(false, historyLimit)
+	}
+	for _, id := range ids {
+		th, err := a.threadOf(id)
 		if err != nil {
 			return err
 		}
-		byID := map[int64]hub.Message{}
-		for _, m := range all {
-			byID[m.ID] = m
-		}
-		for _, id := range ids {
-			m, ok := byID[id]
-			if !ok {
-				return fmt.Errorf("message %d is not in your inbox (of the last %d)", id, historyLimit)
+		found := false
+		for _, m := range th {
+			if m.ID == id {
+				ms, found = append(ms, m), true
+				break
 			}
-			ms = append(ms, m)
+		}
+		if !found {
+			return fmt.Errorf("message %d is not one you sent or received", id)
 		}
 	}
 	for i, m := range ms {
@@ -425,6 +429,19 @@ func (a *App) read(args []string) error {
 		a.printMsg(m)
 	}
 	return nil
+}
+
+func (a *App) threadOf(id int64) ([]hub.Message, error) {
+	var ms []hub.Message
+	err := a.call(func(ctx context.Context, c *hub.Client) error {
+		var err error
+		ms, err = c.Thread(ctx, a.as(), id)
+		return err
+	})
+	if ae := (*hub.APIError)(nil); errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		return nil, fmt.Errorf("message %d is not one you sent or received", id)
+	}
+	return ms, err
 }
 
 // archive marks messages read on the hub: done with, out of the unread count.
@@ -439,9 +456,8 @@ func (a *App) archive(args []string) error {
 	return a.call(func(ctx context.Context, c *hub.Client) error { return c.MarkRead(ctx, a.as(), ids) })
 }
 
-// thread prints the messages of one conversation that reached this worktree,
-// oldest first. The hub has no thread endpoint, so it looks through the last
-// historyLimit messages of the inbox; replies you sent are not in it.
+// thread prints the conversation a message belongs to, both sides, oldest
+// first.
 func (a *App) thread(args []string) error {
 	if len(args) != 1 {
 		return usageError("thread <id>")
@@ -450,66 +466,44 @@ func (a *App) thread(args []string) error {
 	if err != nil {
 		return err
 	}
-	all, err := a.fetch(false, historyLimit)
+	ms, err := a.threadOf(id)
 	if err != nil {
 		return err
 	}
-	tid := int64(0)
-	for _, m := range all {
-		if m.ID == id || m.ThreadID == id {
-			tid = m.ThreadID
-			if tid == 0 {
-				tid = m.ID
-			}
-			break
+	for i, m := range ms {
+		if i > 0 {
+			fmt.Fprintln(a.Stdout)
 		}
-	}
-	if tid == 0 {
-		return fmt.Errorf("message %d is not in your inbox (of the last %d)", id, historyLimit)
-	}
-	n := 0
-	for _, m := range all {
-		if m.ThreadID == tid || m.ID == tid {
-			if n > 0 {
-				fmt.Fprintln(a.Stdout)
-			}
-			a.printMsg(m)
-			n++
-		}
+		a.printMsg(m)
 	}
 	return nil
 }
 
-// search finds received mail whose text or sender contains every word,
-// ignoring case. The hub has no search endpoint, so this filters the last
-// historyLimit messages of the inbox.
+// search lists mail you sent or received that matches every word, newest
+// first, one line each.
 func (a *App) search(args []string) error {
-	if len(args) == 0 {
+	q := strings.Join(strings.Fields(strings.Join(args, " ")), " ")
+	if q == "" {
 		return usageError("search <text>")
 	}
-	words := strings.Fields(strings.ToLower(strings.Join(args, " ")))
-	if len(words) == 0 {
-		return usageError("search <text>")
+	if len(q) > 200 {
+		return errors.New("search text is at most 200 characters")
 	}
-	all, err := a.fetch(false, historyLimit)
-	if err != nil {
+	var ms []hub.Message
+	if err := a.call(func(ctx context.Context, c *hub.Client) error {
+		var err error
+		ms, err = c.Search(ctx, a.as(), q, searchLimit)
+		return err
+	}); err != nil {
 		return err
 	}
-	for i := len(all) - 1; i >= 0; i-- {
-		m := all[i]
-		hay := strings.ToLower(m.From + " " + m.Text)
-		hit := true
-		for _, w := range words {
-			if !strings.Contains(hay, w) {
-				hit = false
-				break
-			}
-		}
-		if !hit {
-			continue
+	for _, m := range ms {
+		to := m.To
+		if to == "" {
+			to = "#" + m.Room
 		}
 		snip := strings.Join(strings.Fields(m.Text), " ")
-		fmt.Fprintf(a.Stdout, "%-6d %-28s %s  %s\n", m.ID, m.From, time.Unix(int64(m.CreatedAt), 0).UTC().Format("2006-01-02"), clip(snip, 120))
+		fmt.Fprintf(a.Stdout, "%-6d %-28s %s  %s\n", m.ID, clip(m.From+" > "+to, 28), time.Unix(int64(m.CreatedAt), 0).UTC().Format("2006-01-02"), clip(snip, 120))
 	}
 	return nil
 }

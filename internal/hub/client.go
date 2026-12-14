@@ -200,6 +200,30 @@ func (c *Client) Status(ctx context.Context, as, text string) error {
 	return c.do(ctx, http.MethodPost, "/hub/api/status", nil, map[string]any{"text": text, "as": as}, nil)
 }
 
+// Thread returns every message in the thread of id that as sent or
+// received, oldest first. A thread as has no message in is a 404.
+func (c *Client) Thread(ctx context.Context, as string, id int64) ([]Message, error) {
+	var out struct {
+		Messages []Message `json:"messages"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/hub/api/thread/"+strconv.FormatInt(id, 10), url.Values{"as": {as}}, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Messages, nil
+}
+
+// Search returns messages as sent or received that match every word of q,
+// newest first. q is at most 200 characters.
+func (c *Client) Search(ctx context.Context, as, q string, limit int) ([]Message, error) {
+	var out struct {
+		Messages []Message `json:"messages"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/hub/api/search", url.Values{"as": {as}, "q": {q}, "limit": {strconv.Itoa(limit)}}, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Messages, nil
+}
+
 // Agents lists every agent the hub knows.
 func (c *Client) Agents(ctx context.Context) ([]Agent, error) {
 	var out struct {
@@ -351,6 +375,9 @@ func errorText(raw []byte) string {
 				}
 				break
 			}
+		}
+		if a, ok := m["agent"].(string); ok && a != "" {
+			msg += ": " + a // 404 unknown agent names who
 		}
 	}
 	msg = strings.Join(strings.Fields(msg), " ")

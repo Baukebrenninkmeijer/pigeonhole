@@ -32,8 +32,15 @@ func TestRealHub(t *testing.T) {
 	r := f.out(a, "real hub answer", "reply", q)
 	is(t, "reply arrives", f.out(b, "", "check"), r)
 	is(t, "replying marks the question read", f.out(a, "", "check"), "")
-	contains(t, "thread", f.out(b, "", "thread", r), "in-reply-to: "+q)
+	th := f.out(b, "", "thread", r)
+	contains(t, "thread has the reply", th, "in-reply-to: "+q)
+	contains(t, "thread has the sender's own question", th, "real hub question")
 	contains(t, "search", f.out(a, "", "search", "question"), q)
+	contains(t, "search covers sent mail", f.out(b, "", "search", "question"), q)
+	contains(t, "read <id> of sent mail", f.out(b, "", "read", q), "to: "+an)
+	if r := f.run(a, "x", "send", "nobody-"+tag); r.code == 0 || !strings.Contains(r.err, "unknown agent") {
+		t.Errorf("send to an unknown agent: %+v", r)
+	}
 	f.out(b, "", "archive", r)
 	is(t, "archive", f.out(b, "", "check"), "")
 	f.out(a, "on PROJ-812", "status")
