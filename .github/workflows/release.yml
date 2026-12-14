@@ -1,0 +1,61 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # A release whose tag disagrees with the code is a release nobody can
+      # install: the launcher runs a binary only when its version matches
+      # plugin.json, and install.sh fetches by this tag.
+      - name: tag matches the version in the code and both manifests
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          code=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/cli/app.go)
+          plugin=$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')
+          claude=$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')
+          echo "tag $tag; cli.Version $code; plugin.json $plugin; .claude-plugin/plugin.json $claude"
+          for v in "$code" "$plugin" "$claude"; do
+            if [ "$v" != "$tag" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match cli.Version ($code), plugin.json ($plugin) and .claude-plugin/plugin.json ($claude)"
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: test
+        run: go test ./...
+
+      # modernc.org/sqlite is pure Go, so CGO_ENABLED=0 cross-compiles
+      # every target from one runner. install.sh downloads these four files
+      # and SHA256SUMS by name.
+      - name: build
+        run: |
+          mkdir dist
+          for os in darwin linux; do
+            for arch in amd64 arm64; do
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" \
+                -o "dist/pigeonhole-$os-$arch" ./cmd/pigeonhole
+            done
+          done
+          (cd dist && sha256sum pigeonhole-* > SHA256SUMS)
+          ls -l dist
+
+      - name: attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/*

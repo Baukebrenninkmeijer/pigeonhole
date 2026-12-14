@@ -6,9 +6,8 @@ on:
 
 jobs:
   test:
-    # Ubuntu is the load-bearing half: /bin/sh there is dash, where $RANDOM
-    # degrades to 0 and find is GNU rather than BSD. macOS is the platform this
-    # is actually used on. Both, or the portability claim is just a comment.
+    # Ubuntu runs the launcher under dash and git as GNU tools see it; macOS
+    # is where pigeonhole is mostly used. Both, or portability is a comment.
     strategy:
       fail-fast: false
       matrix:
@@ -23,13 +22,24 @@ jobs:
           git config --global user.name CI
           git config --global init.defaultBranch main
 
-      - name: shell
-        run: |
-          sh --version 2>&1 | head -1 || true
-          ls -l /bin/sh
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: vet
+        run: go vet ./...
 
       - name: test
-        run: sh test.sh
+        run: go test -race ./...
+
+      - name: launcher and installer parse under sh and dash
+        run: |
+          sh -n bin/pigeonhole
+          sh -n install.sh
+          if command -v dash >/dev/null; then dash -n bin/pigeonhole; dash -n install.sh; fi
 
       - name: manifests are valid JSON
         run: |

@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>pigeonhole · dashboard</title>
+<style>
+:root{
+  --walnut:#1f1b16;--parchment:#f2e9d8;--stamp:#d9642c;
+  --bg:#f7f2e8;--card:#fffcf6;--ink:#1f1b16;--ink-2:#5d554a;--ink-3:#8f8576;
+  --line:#e6dccb;--line-2:#d8ccb7;--soft:#efe6d6;--stamp-soft:#f6dccd;--stamp-ink:#a8431a;
+  --h0:#ece3d3;--h1:#f3cfb9;--h2:#eeaa86;--h3:#e58757;--h4:#d9642c;--h5:#a8431a;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"Helvetica Neue",Arial,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#17140f;--card:#1f1b16;--ink:#f2e9d8;--ink-2:#c2b7a4;--ink-3:#8a806f;
+  --line:#2e2820;--line-2:#3b342a;--soft:#28231c;--stamp-soft:#3a2418;--stamp-ink:#f08a55;
+  --h0:#2a251d;--h1:#4a2c1c;--h2:#74391d;--h3:#a3481f;--h4:#d9642c;--h5:#f08a55;
+}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 var(--sans);font-feature-settings:"kern"}
+.wrap{max-width:1120px;margin:0 auto;padding:36px 24px 56px}
+header{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:16px 32px;padding-bottom:22px;border-bottom:1px solid var(--line-2)}
+.brand{display:flex;align-items:center;gap:14px}
+.brand svg{flex:none}
+.word{font:500 28px/1 var(--mono);letter-spacing:-.02em}
+.tag{font:12.5px/1.4 var(--mono);color:var(--ink-3);margin-top:6px}
+.meta{font:12.5px/1.6 var(--mono);color:var(--ink-2);text-align:right}
+.meta b{font-weight:600;color:var(--ink)}
+h2{font:600 12px/1 var(--mono);text-transform:uppercase;letter-spacing:.12em;color:var(--ink-3);margin:40px 0 14px;display:flex;align-items:center;gap:10px}
+h2::after{content:"";flex:1;height:1px;background:var(--line)}
+.hero>*,.strip>*,.grid2>*,.grid3>*{min-width:0}
+.hero{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:26px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 18px 16px;position:relative;overflow:hidden}
+.kpi .n{font:500 40px/1.05 var(--mono);letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.kpi .l{font-weight:600;margin-top:10px}
+.kpi .s{color:var(--ink-3);font-size:13px;margin-top:2px}
+.kpi.hot{border-color:color-mix(in srgb,var(--stamp) 45%,var(--line))}
+.kpi.hot::before{content:"";position:absolute;left:0;top:0;width:30px;height:7px;background:var(--stamp);border-radius:0 0 3px 0}
+.kpi.hot .n{color:var(--stamp-ink)}
+.strip{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:14px}
+.mini{border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.mini .n{font:500 20px/1 var(--mono);font-variant-numeric:tabular-nums}
+.mini .l{color:var(--ink-2);font-size:13px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid3{display:grid;grid-template-columns:1.25fr 1fr;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+.card h3{margin:0 0 2px;font-size:15px;font-weight:600}
+.card .sub{color:var(--ink-3);font-size:13px;margin:0 0 14px}
+svg.chart{width:100%;height:auto;display:block;overflow:visible}
+svg text{font-family:var(--mono);font-size:11px;fill:var(--ink-3)}
+.gl{stroke:var(--line);stroke-width:1}
+.area{fill:var(--stamp);fill-opacity:.16}
+.sline{fill:none;stroke:var(--stamp);stroke-width:2.2;stroke-linejoin:round;stroke-linecap:round}
+.rline{fill:none;stroke:var(--ink);stroke-opacity:.62;stroke-width:1.6;stroke-dasharray:4 3;stroke-linejoin:round}
+.dot{fill:var(--stamp);stroke:var(--card);stroke-width:2}
+.bar{fill:var(--ink);fill-opacity:.78}
+.bar.hot{fill:var(--stamp);fill-opacity:1}
+.bn{fill:var(--ink-2);font-size:11px}
+.key{display:flex;gap:18px;flex-wrap:wrap;font:12px var(--mono);color:var(--ink-2);margin-top:10px}
+.key i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px;background:var(--stamp)}
+.key i.r{background:none;border-top:2px dashed var(--ink-2);height:0}
+.funnel{display:grid;gap:10px}
+.fs{display:grid;grid-template-columns:88px 1fr 112px;align-items:center;gap:12px}
+.fs .lab{font:13px var(--mono);color:var(--ink-2)}
+.track{height:26px;background:var(--soft);border-radius:7px;overflow:hidden}
+.fill{height:100%;background:var(--ink);opacity:.82;border-radius:7px;min-width:2px}
+.fs:first-child .fill{background:var(--stamp);opacity:1}
+.fs .num{font:500 14px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
+.fs .num small{display:block;font-size:11px;color:var(--ink-3);font-weight:400}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.chip{font:12px var(--mono);border:1px solid var(--line-2);border-radius:999px;padding:4px 10px;color:var(--ink-2)}
+.chip b{color:var(--ink);font-weight:600;margin-left:4px}
+.ages{display:grid;gap:9px}
+.age{display:grid;grid-template-columns:72px 1fr 40px;gap:10px;align-items:center;font:13px var(--mono)}
+.age .t{height:12px;background:var(--soft);border-radius:4px;overflow:hidden}
+.age .f{height:100%;background:var(--ink);opacity:.7;border-radius:4px}
+.age.hot .f{background:var(--stamp);opacity:1}
+.age .c{text-align:right;font-variant-numeric:tabular-nums}
+.h0{fill:var(--h0)}.h1{fill:var(--h1)}.h2{fill:var(--h2)}.h3{fill:var(--h3)}.h4{fill:var(--h4)}.h5{fill:var(--h5)}
+.legend{display:flex;align-items:center;gap:4px;font:11px var(--mono);color:var(--ink-3);margin-top:10px}
+.legend span{width:14px;height:14px;border-radius:3px;display:inline-block}
+.lg0{background:var(--h0)}.lg1{background:var(--h1)}.lg2{background:var(--h2)}.lg3{background:var(--h3)}.lg4{background:var(--h4)}.lg5{background:var(--h5)}
+dl.facts{display:grid;grid-template-columns:1fr auto;gap:9px 16px;margin:0}
+dl.facts dt{color:var(--ink-2);font-size:14px}
+dl.facts dd{margin:0;font:500 14px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
+dl.facts .sep{grid-column:1/-1;height:1px;background:var(--line);margin:3px 0}
+.tbl{width:100%;border-collapse:separate;border-spacing:0;font-size:14px}
+.tbl th{font:600 11px var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--ink-3);text-align:left;padding:0 10px 10px;border-bottom:1px solid var(--line-2);white-space:nowrap}
+.tbl td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
+.tbl tr:last-child td{border-bottom:none}
+.tbl .num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+.tbl .nm{font-family:var(--mono);font-size:13px;white-space:nowrap}
+.tbl .st{color:var(--ink-2);max-width:340px}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.pill{display:inline-block;font:600 10.5px/1 var(--mono);text-transform:uppercase;letter-spacing:.06em;padding:4px 7px;border-radius:999px;border:1px solid var(--line-2);color:var(--ink-2);white-space:nowrap;vertical-align:1px}
+.pill.live{border-color:var(--ink-2);color:var(--ink)}
+.pill.gone{background:var(--stamp);border-color:var(--stamp);color:#fff8ef}
+.pill.quiet{color:var(--ink-3)}
+.pill.ret{color:var(--ink-3);border-style:dashed}
+.hb{display:grid;grid-template-columns:110px 1fr 70px 70px 70px;gap:12px;align-items:center;font:13px var(--mono);padding:8px 0;border-bottom:1px solid var(--line)}
+.hb:last-child{border-bottom:none}
+.hb.head{color:var(--ink-3);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:600;padding-top:0}
+.hb .t{height:8px;background:var(--soft);border-radius:4px;overflow:hidden}
+.hb .f{height:100%;background:var(--ink);opacity:.55}
+.hb .r{text-align:right;font-variant-numeric:tabular-nums}
+.empty{border:1px dashed var(--line-2);border-radius:12px;padding:22px;text-align:center;color:var(--ink-3);font-size:14px}
+.empty b{display:block;color:var(--ink-2);font-weight:600;margin-bottom:4px}
+.note{color:var(--ink-3);font-size:12.5px;margin-top:12px}
+footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--line-2);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font:12px var(--mono);color:var(--ink-3)}
+@media (max-width:900px){.hero,.strip{grid-template-columns:repeat(2,1fr)}.grid2,.grid3{grid-template-columns:1fr}.meta{text-align:left}}
+@media (max-width:520px){.tbl.wrap .nm{white-space:normal;overflow-wrap:anywhere}.tbl td,.tbl th{padding-left:6px;padding-right:6px}.wrap{padding:22px 14px 40px}.kpi .n{font-size:32px}.hero,.strip{gap:10px}.fs{grid-template-columns:64px 1fr 84px;gap:8px}.hb{grid-template-columns:84px 1fr 54px 54px 54px;gap:6px;font-size:12px}.word{font-size:24px}}
+.src{font:600 10.5px/1 var(--mono);text-transform:none;letter-spacing:.02em;color:var(--ink-3);border:1px solid var(--line-2);border-radius:999px;padding:4px 8px;flex:none}
+.src.off{color:var(--stamp-ink);border-color:color-mix(in srgb,var(--stamp) 45%,var(--line))}
+.kpi.off .n{color:var(--ink-3)}
+.unavail{border:1px dashed color-mix(in srgb,var(--stamp) 55%,var(--line-2));background:color-mix(in srgb,var(--stamp-soft) 35%,var(--card));border-radius:14px;padding:20px 22px;display:grid;grid-template-columns:auto 1fr;gap:6px 16px;align-items:start}
+.unavail svg{grid-row:span 2;margin-top:2px}
+.unavail b{font-weight:600}
+.unavail p{margin:0;color:var(--ink-2);font-size:14px}
+.unavail code,.note code{font:12.5px var(--mono);background:var(--soft);border-radius:5px;padding:1px 5px}
+.pill.cl{text-transform:none;letter-spacing:0}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="brand">
+    <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="2" y="4" width="11" height="11" rx="1.5"/><rect x="16.5" y="4" width="11" height="11" rx="1.5"/><rect x="31" y="4" width="11" height="11" rx="1.5"/>
+        <rect x="2" y="18" width="11" height="11" rx="1.5"/><rect x="16.5" y="18" width="11" height="11" rx="1.5"/><rect x="31" y="18" width="11" height="11" rx="1.5"/>
+        <rect x="2" y="32" width="11" height="11" rx="1.5"/><rect x="16.5" y="32" width="11" height="11" rx="1.5"/><rect x="31" y="32" width="11" height="11" rx="1.5"/>
+      </g>
+      <rect x="18.5" y="15.5" width="7" height="4" rx=".8" fill="#d9642c"/>
+    </svg>
+    <div>
+      <div class="word">pigeonhole</div>
+      <div class="tag">mail through the hub, a board on this machine</div>
+    </div>
+  </div>
+  <div class="meta">
+    generated <b>{{.Generated}}</b><br>
+    {{if .Hub}}hub mail, last {{.Hub.Days}} days · {{.Hub.KPIs.ActiveAgents}} of {{.Hub.KPIs.Agents}} agent(s) seen today{{else}}hub unavailable · local numbers only{{end}}
+  </div>
+</header>
+
+<section class="hero" aria-label="key numbers">
+  {{if .Hub}}
+  <div class="kpi">
+    <div class="n">{{.Hub.KPIs.Messages}}</div>
+    <div class="l">messages</div>
+    <div class="s">last {{.Hub.Days}} days · {{.Hub.KPIs.OpenAsks}} ask(s) unanswered</div>
+  </div>
+  <div class="kpi{{if .Hub.KPIs.Unread}} hot{{end}}">
+    <div class="n">{{.Hub.KPIs.Unread}}</div>
+    <div class="l">unread now</div>
+    <div class="s">across every agent on the hub</div>
+  </div>
+  <div class="kpi">
+    <div class="n">{{.TTRMedian}}</div>
+    <div class="l">median time to read</div>
+    <div class="s">read rate {{.ReadRate}} · reply rate {{.ReplyRate}}</div>
+  </div>
+  {{else}}
+  <div class="kpi off"><div class="n">–</div><div class="l">messages</div><div class="s">hub unavailable</div></div>
+  <div class="kpi off"><div class="n">–</div><div class="l">unread now</div><div class="s">hub unavailable</div></div>
+  <div class="kpi off"><div class="n">–</div><div class="l">median time to read</div><div class="s">hub unavailable</div></div>
+  {{end}}
+  <div class="kpi">
+    <div class="n">{{.L.Live}}</div>
+    <div class="l">on the board</div>
+    <div class="s">{{.L.LiveWithStatus}} with a status · {{.L.Known}} worktrees here</div>
+  </div>
+</section>
+<section class="strip" aria-label="more numbers">
+  <div class="mini"><span class="l">collision warnings</span><span class="n">{{index .L.Totals "warn"}}</span></div>
+  <div class="mini"><span class="l">claims active</span><span class="n">{{.L.ClaimsActive}}</span></div>
+  <div class="mini"><span class="l">shared worktrees</span><span class="n">{{.L.SharedWorktrees}}</span></div>
+  <div class="mini"><span class="l">failed pushes</span><span class="n">{{if .Hub}}{{.Hub.KPIs.FailedDeliveries}}{{else}}–{{end}}</span></div>
+</section>
+
+<h2>Mail <span class="src{{if not .Hub}} off{{end}}">{{if .Hub}}from the hub{{else}}hub unavailable{{end}}</span></h2>
+{{if .Hub}}
+<div class="grid3">
+  <div class="card">
+    <h3>From send to reply</h3>
+    <p class="sub">Every receipt in the last {{.Hub.Days}} days, and how far it got. A room post counts once per recipient.</p>
+    {{if .Hub.Funnel.Sent}}
+    <div class="funnel">
+      {{range .Funnel}}
+      <div class="fs">
+        <span class="lab">{{.Label}}</span>
+        <div class="track"><div class="fill" style="width:{{.Width}}%"></div></div>
+        <span class="num">{{.N}}<small>{{if .OfPrev}}{{.OfPrev}} of previous{{else}}100%{{end}}</small></span>
+      </div>
+      {{end}}
+    </div>
+    {{if .Pushes}}<div class="chips">{{range .Pushes}}<span class="chip">{{.Label}}<b>{{.N}}</b></span>{{end}}</div>{{end}}
+    <p class="note">Delivered means it showed up in the recipient's inbox; read means the recipient archived it or replied.</p>
+    {{else}}
+    <div class="empty"><b>No mail in this window</b>Once agents write to each other, this shows how much was delivered, read and answered.</div>
+    {{end}}
+  </div>
+  <div class="card">
+    <h3>Unread mail by age</h3>
+    <p class="sub">Mail waiting in any agent's inbox. Old mail here means a recipient that has not been back.</p>
+    {{if .Hub.KPIs.Unread}}
+    <div class="ages">
+      {{range .Aging}}
+      <div class="age{{if .Hot}} hot{{end}}"><span>{{.Label}}</span><div class="t"><div class="f" style="width:{{.Width}}%"></div></div><span class="c">{{.N}}</span></div>
+      {{end}}
+    </div>
+    {{else}}
+    <div class="empty"><b>Inbox zero, everywhere</b>No agent has unread mail.</div>
+    {{end}}
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>Last {{.Hub.Days}} days</h3>
+  <p class="sub">Messages sent and read per day. {{.Trend.TotalSend}} sent, {{.Trend.TotalRead}} read.</p>
+  {{if .Trend.Empty}}
+  <div class="empty"><b>Quiet fortnight</b>Nothing was sent or read in this window.</div>
+  {{else}}
+  <svg class="chart" viewBox="0 0 {{.Trend.W}} {{.Trend.H}}" role="img" aria-label="messages sent and read per day">
+    {{range .Trend.Grid}}<line class="gl" x1="40" x2="{{$.Trend.W}}" y1="{{.Y}}" y2="{{.Y}}"/><text x="32" y="{{.Y}}" dy="4" text-anchor="end">{{.Label}}</text>{{end}}
+    <path class="area" d="{{.Trend.SendArea}}"/>
+    <polyline class="sline" points="{{.Trend.SendLine}}"/>
+    <polyline class="rline" points="{{.Trend.ReadLine}}"/>
+    <circle class="dot" cx="{{.Trend.LastX}}" cy="{{.Trend.LastSendY}}" r="4"/>
+    {{range .Trend.XLabels}}<text x="{{.X}}" y="{{$.Trend.H}}" dy="-6" text-anchor="middle">{{.Label}}</text>{{end}}
+  </svg>
+  <div class="key"><span><i></i>sent</span><span><i class="r"></i>read</span></div>
+  {{end}}
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>Agents on the hub</h3>
+  <p class="sub">Every agent the hub knows, worktrees and the rest, most recently seen first.</p>
+  {{if .HubAgents}}
+  <div class="scroll">
+  <table class="tbl">
+    <thead><tr><th>agent</th><th>client</th><th class="num">sent</th><th class="num">recv</th><th class="num">read</th><th class="num">time to read</th><th class="num">unread</th><th class="num">last seen</th><th>status</th></tr></thead>
+    <tbody>
+    {{range .HubAgents}}
+    <tr>
+      <td class="nm">{{.Name}}</td>
+      <td>{{if .Client}}<span class="pill cl{{if .Active}} live{{end}}">{{.Client}}</span>{{end}}</td>
+      <td class="num">{{.Sent}}</td>
+      <td class="num">{{.Received}}</td>
+      <td class="num">{{.ReadRate}}</td>
+      <td class="num">{{.TTR}}</td>
+      <td class="num">{{if .Unread}}<span class="pill gone">{{.Unread}}</span>{{else}}0{{end}}</td>
+      <td class="num">{{ago .LastSeen}}</td>
+      <td class="st">{{.Status}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{if .MoreHub}}<p class="note">and {{.MoreHub}} more; run <code>pigeonhole stats</code> for the full list.</p>{{end}}
+  {{else}}
+  <div class="empty"><b>Nobody on the hub yet</b>Agents appear once they make their first call.</div>
+  {{end}}
+</div>
+{{else}}
+<div class="unavail" role="status">
+  <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#d9642c" stroke-width="2"/><path d="M12 7v6" stroke="#d9642c" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.3" fill="#d9642c"/></svg>
+  <b>Mail numbers are unavailable</b>
+  <p>The hub at <code>{{.HubURL}}</code> did not answer: {{.HubErr}}. Mail lives only in the hub, so its funnel, trend and agents show up here once it is back. Everything below is from this machine and current. Sends made meanwhile wait in the local outbox.</p>
+</div>
+{{end}}
+
+<h2>This machine <span class="src">local</span></h2>
+<div class="grid2">
+  <div class="card">
+    <h3>Sessions and the board</h3>
+    <p class="sub">Several sessions in one worktree share one name, so one session can see a notice another acts on.</p>
+    <dl class="facts">
+      <dt>worktrees on the board (joined in 2 days)</dt><dd>{{.L.Live}}</dd>
+      <dt>... with a status line</dt><dd>{{.L.LiveWithStatus}}</dd>
+      <dt>retired (quiet for 31 days)</dt><dd>{{.L.Retired}}</dd>
+      <div class="sep"></div>
+      <dt>worktrees that had several sessions at once</dt><dd>{{.L.SharedWorktrees}}</dd>
+      <dt>most sessions at once{{if .L.MaxConcurrentBox}} ({{.L.MaxConcurrentBox}}){{end}}</dt><dd>{{.L.MaxConcurrency}}</dd>
+      <dt>status updates</dt><dd>{{index .L.Totals "status"}}</dd>
+    </dl>
+  </div>
+  <div class="card">
+    <h3>Collisions</h3>
+    <p class="sub">Warnings before editing a file a sibling worktree touched or claimed.</p>
+    <dl class="facts">
+      <dt>edits tracked</dt><dd>{{index .L.Totals "edit"}}</dd>
+      <dt>collision warnings shown</dt><dd>{{index .L.Totals "warn"}}</dd>
+      <dt>answered with a message to that peer in 10 min</dt><dd>{{.L.WarningsCoordinated}} ({{.WarnAnswered}})</dd>
+      <div class="sep"></div>
+      <dt>claims active</dt><dd>{{.L.ClaimsActive}}</dd>
+      <dt>claims expired or released</dt><dd>{{.L.ClaimsExpired}}</dd>
+      <dt>commits refused by the guard</dt><dd>{{index .L.Totals "guard-block"}}</dd>
+    </dl>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>Worktrees</h3>
+  <p class="sub">Claude Code sessions on this machine, from the local board.</p>
+  {{if .Agents}}
+  <div class="scroll">
+  <table class="tbl">
+    <thead><tr><th>worktree</th><th></th><th class="num">sessions</th><th class="num">edits</th><th class="num">warned</th><th class="num">last seen</th><th>working on</th></tr></thead>
+    <tbody>
+    {{range .Agents}}
+    <tr>
+      <td class="nm">{{.Name}}</td>
+      <td>{{if .Retired}}<span class="pill ret">retired</span>{{else if .OnRoster}}<span class="pill live">live</span>{{else}}<span class="pill quiet">quiet</span>{{end}}</td>
+      <td class="num">{{.Sessions}}{{if gt .MaxConcurrent 1}} <span class="pill">×{{.MaxConcurrent}}</span>{{end}}</td>
+      <td class="num">{{.Edits}}</td>
+      <td class="num">{{.Warned}}</td>
+      <td class="num">{{ago .LastSeen}}</td>
+      <td class="st">{{.Status}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{if .MoreAgents}}<p class="note">and {{.MoreAgents}} more; run <code>pigeonhole stats</code> for the full list.</p>{{end}}
+  {{else}}
+  <div class="empty"><b>Nobody here yet</b>Worktrees appear once they join, which the session-start hook does for you.</div>
+  {{end}}
+</div>
+
+<div class="grid2" style="margin-top:14px">
+  <div class="card">
+    <h3>When agents are busy</h3>
+    <p class="sub">Sends, edits, claims and status updates by weekday and hour, last 4 weeks, local time.</p>
+    {{if .Heat.Empty}}
+    <div class="empty"><b>No activity yet</b>The heatmap fills in as agents work.</div>
+    {{else}}
+    <svg class="chart" viewBox="0 0 {{.Heat.W}} {{.Heat.H}}" role="img" aria-label="activity by weekday and hour">
+      {{range .Heat.Cols}}<text x="{{.X}}" y="11" text-anchor="middle">{{.Label}}</text>{{end}}
+      {{range .Heat.Rows}}<text x="0" y="{{.X}}">{{.Label}}</text>{{end}}
+      {{range .Heat.Cells}}<rect class="h{{.Level}}" x="{{.X}}" y="{{.Y}}" width="22" height="22" rx="4"><title>{{.Title}}</title></rect>{{end}}
+    </svg>
+    <div class="legend">less {{range .Heat.Legend}}<span class="lg{{.}}"></span>{{end}} more</div>
+    {{end}}
+  </div>
+  <div class="card">
+    <h3>Hook health</h3>
+    <p class="sub">Runs in the last 7 days. Durations are measured inside the binary, bucketed, and exclude process start-up; a hub check is capped at one second.</p>
+    {{if .Hooks}}
+    <div class="hb head"><span>hook</span><span>runs</span><span class="r">7 days</span><span class="r">p50</span><span class="r">p95</span></div>
+    {{range .Hooks}}
+    <div class="hb"><span>{{.Hook}}</span><div class="t"><div class="f" style="width:{{.Width}}%"></div></div><span class="r">{{.N7}}</span><span class="r">{{.P50}}</span><span class="r">{{.P95}}</span></div>
+    {{end}}
+    {{else}}
+    <div class="empty"><b>No hook runs recorded</b>Hooks record a run once the plugin is installed in Claude Code.</div>
+    {{end}}
+  </div>
+</div>
+
+<footer>
+  <span>one file, no scripts, no network · regenerate with <b>pigeonhole dashboard</b>{{if .LogSince}} · local log since {{.LogSince}}{{end}}</span>
+  <span>pigeonhole {{.Version}}</span>
+</footer>
+</div>
+</body>
+</html>
